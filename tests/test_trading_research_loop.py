@@ -52,6 +52,19 @@ def _trusted_producer(_state, _role, _task_id):
     return True
 
 
+def test_topic_routing_can_be_owned_by_hermes_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    (tmp_path / "config.yaml").write_text(
+        "trading_research:\n  topic_by_role:\n    kronos: 4242\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    assert topic_for_role("kronos") == 4242
+    assert topic_for_role("researcher") == 11
+
+
 def test_state_survives_restart_and_writes_required_layout(tmp_path: Path):
     store = TradingResearchLoopStore(tmp_path)
     state = _open(store)
@@ -66,11 +79,11 @@ def test_state_survives_restart_and_writes_required_layout(tmp_path: Path):
     assert loaded["consecutive_failures"] == 0
     assert loaded["limits"]["max_iterations"] == 5
     assert loaded["telegram_threads"] == {
-        "orchestrator": 1,
-        "researcher": 10,
-        "developer": 11,
-        "backtester": 13,
-        "reviewer": 16,
+        "orchestrator": 10,
+        "researcher": 11,
+        "developer": 13,
+        "backtester": 16,
+        "reviewer": 1674,
         "benchmark": 68,
         "risk": 106,
         "kronos": 1490,
@@ -494,12 +507,18 @@ def test_kanban_decomposition_uses_official_board_and_is_idempotent(tmp_path: Pa
             board="trading-research",
         )
         assert ids == again
-        assert set(ids) == {"parent", "research", "development", "backtest", "review"}
+        assert set(ids) == {"parent", "research", "kronos", "development", "backtest", "review"}
         tasks = {key: kb.get_task(conn, task_id) for key, task_id in ids.items()}
         assert tasks["research"].assignee == "researcher"
+        assert tasks["kronos"].assignee == "kronos"
         assert tasks["development"].assignee == "developer"
         assert tasks["backtest"].assignee == "tester"
         assert tasks["review"].assignee == "reviewer"
+        assert tasks["kronos"].skills == [
+            "trading-research-loop",
+            "trading-strategy-research",
+            "kronos-forecasting",
+        ]
         assert tasks["backtest"].max_retries == 2
         assert tasks["review"].skills == ["trading-research-loop", "trading-strategy-research"]
         assert all("loop_id" in (task.body or "") for task in tasks.values())

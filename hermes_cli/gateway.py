@@ -1452,10 +1452,20 @@ def _gateway_list() -> None:
         return
 
     current = get_active_profile_name()
+    served_profiles: set[str] = set()
+    try:
+        runtime = json.loads((Path(get_hermes_home()) / "gateway_state.json").read_text(encoding="utf-8"))
+        if runtime.get("gateway_state") == "running":
+            served_profiles = {
+                str(name) for name in runtime.get("served_profiles", []) if name
+            }
+    except Exception:
+        pass
 
     print("Gateways:")
     for prof in profiles:
-        marker = "✓" if prof.gateway_running else "✗"
+        multiplexed = not prof.gateway_running and prof.name in served_profiles
+        marker = "↳" if multiplexed else ("✓" if prof.gateway_running else "✗")
         label = prof.name
         if prof.name == current:
             label += " (current)"
@@ -1469,6 +1479,8 @@ def _gateway_list() -> None:
                     parts.append(f"PID {pid}")
             except Exception:
                 pass
+        elif multiplexed:
+            parts.append(f"served by {current or 'default'} multiplexer")
         else:
             parts.append("not running")
         print(" — ".join(parts))

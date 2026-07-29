@@ -29,16 +29,18 @@ SCHEMA_VERSION = 1
 KANBAN_BOARD = "trading-research"
 LOOP_TYPE = "TradingResearchLoop"
 RECOVERY_ATTESTATION_TTL_SECONDS = 300
-TOPIC_BY_ROLE = {
-    "orchestrator": 1,
-    "researcher": 10,
-    "developer": 11,
-    "backtester": 13,
-    "reviewer": 16,
+DEFAULT_TOPIC_BY_ROLE = {
+    "orchestrator": 10,
+    "researcher": 11,
+    "developer": 13,
+    "backtester": 16,
+    "reviewer": 1674,
     "benchmark": 68,
     "risk": 106,
     "kronos": 1490,
 }
+# Backward-compatible public constant. Runtime routing is configuration-owned.
+TOPIC_BY_ROLE = DEFAULT_TOPIC_BY_ROLE
 DEFAULT_LIMITS = {
     "max_iterations": 5,
     "max_experiments": 20,
@@ -156,9 +158,28 @@ def experiment_fingerprint(definition: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(definition).encode("utf-8")).hexdigest()
 
 
+def configured_topic_by_role() -> dict[str, int]:
+    """Return the canonical Telegram routing, with safe built-in defaults."""
+    mapping = dict(DEFAULT_TOPIC_BY_ROLE)
+    config_path = default_root().parents[1] / "config.yaml"
+    try:
+        import yaml
+
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        configured = config.get("trading_research", {}).get("topic_by_role", {})
+        if isinstance(configured, Mapping):
+            for role, topic_id in configured.items():
+                normalized_role = str(role).strip().lower()
+                if normalized_role in mapping and isinstance(topic_id, int) and topic_id > 0:
+                    mapping[normalized_role] = topic_id
+    except (OSError, TypeError, ValueError):
+        pass
+    return mapping
+
+
 def topic_for_role(role: str) -> int:
     try:
-        return TOPIC_BY_ROLE[role.strip().lower()]
+        return configured_topic_by_role()[role.strip().lower()]
     except KeyError as exc:
         raise ValueError(f"unknown trading-research role: {role!r}") from exc
 
@@ -246,6 +267,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 _TASK_ROLE_BY_KEY = {
     "parent": "orchestrator",
     "research": "researcher",
+    "kronos": "kronos",
     "development": "developer",
     "backtest": "backtester",
     "review": "reviewer",
@@ -280,7 +302,7 @@ def _task_is_official_producer(task: Any, *, loop_id: str, role: str) -> bool:
         and metadata.get("loop_type") == LOOP_TYPE
         and metadata.get("board") == KANBAN_BOARD
         and metadata.get("role") == role
-        and metadata.get("topic_id") == TOPIC_BY_ROLE.get(role)
+        and metadata.get("topic_id") == configured_topic_by_role().get(role)
         and metadata.get("live_trading") is False
     )
 
@@ -410,7 +432,7 @@ class TradingResearchLoopStore:
                 "updated_at": created,
                 "kanban_board": KANBAN_BOARD,
                 "kanban_tasks": {},
-                "telegram_threads": dict(TOPIC_BY_ROLE),
+                "telegram_threads": configured_topic_by_role(),
                 "artifacts": [],
                 "current_candidate": None,
                 "stop_reason": None,
@@ -967,7 +989,7 @@ def _task_body(loop_id: str, hypothesis: Mapping[str, Any], role: str, board: st
     metadata = {
         "schema": "trading-research-loop-task/v1", "loop_id": loop_id,
         "loop_type": LOOP_TYPE, "board": board, "role": role,
-        "hypothesis": dict(hypothesis), "topic_id": TOPIC_BY_ROLE[role],
+        "hypothesis": dict(hypothesis), "topic_id": topic_for_role(role),
         "live_trading": False,
     }
     return (
@@ -1010,12 +1032,13 @@ def decompose_hypothesis(
         "initial_status": "running", "board": board,
     }
     parent = kb.create_task(
-        conn, title=f"[{loop_id}] Govern hypothesis {hypothesis_id}",
+        conn, title=f"[{loop_id}] Initialize hypothesis {hypothesis_id}",
         body=_task_body(loop_id, hypothesis, "orchestrator", board), assignee="orchestrator",
         idempotency_key=f"{base}:parent", skills=["trading-research-loop"], **common,
     )
     specs = (
         ("research", "researcher", "Research and baseline design", parent),
+        ("kronos", "kronos", "Kronos forecast and predictive validation", None),
         ("development", "developer", "Implement reproducible candidate", None),
         ("backtest", "backtester", "Fee-aware independent backtest", None),
         ("review", "reviewer", "Independent falsification review", None),
@@ -1025,6 +1048,8 @@ def decompose_hypothesis(
     for key, role, title, _ in specs:
         assignee = "tester" if role == "backtester" else role
         skills = ["trading-research-loop", "trading-strategy-research"]
+        if role == "kronos":
+            skills.append("kronos-forecasting")
         task_id = kb.create_task(
             conn, title=f"[{loop_id}/{hypothesis_id}] {title}",
             body=_task_body(loop_id, hypothesis, role, board), assignee=assignee,
@@ -1052,7 +1077,6 @@ def reconstruct_from_kanban(conn: Any, loop_id: str) -> dict[str, Any]:
     tasks = kb.list_tasks(conn, tenant=f"trading-research-loop:{loop_id}", include_archived=True)
     if not tasks:
         raise FileNotFoundError(f"no Kanban tasks found for loop {loop_id}")
-    role_to_key = {"orchestrator": "parent", "researcher": "research", "developer": "development", "backtester": "backtest", "reviewer": "review"}
     ids: dict[str, str] = {}
     hypotheses: dict[str, dict[str, Any]] = {}
     board = KANBAN_BOARD
@@ -1063,7 +1087,7 @@ def reconstruct_from_kanban(conn: Any, loop_id: str) -> dict[str, Any]:
         role = str(metadata.get("role"))
         if not _task_is_official_producer(task, loop_id=loop_id, role=role):
             continue
-        key = role_to_key.get(role)
+        key = _TASK_KEY_BY_ROLE.get(role)
         if key:
             ids[key] = task.id
         hypothesis = metadata.get("hypothesis") or {}

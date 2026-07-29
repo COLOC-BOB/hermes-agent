@@ -10271,6 +10271,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 )
                 continue
 
+            # A secondary profile without its own Telegram credential is served
+            # by the primary listener and must not start an empty adapter. Empty
+            # adapters produced duplicate errors and raced the primary while
+            # writing the process-wide gateway status.
+            if (
+                platform is Platform.TELEGRAM
+                and not str(getattr(platform_config, "token", "") or "").strip()
+            ):
+                logger.info(
+                    "[MULTIPLEX] Profile '%s': using primary Telegram listener "
+                    "(no profile-specific bot token)",
+                    profile_name,
+                )
+                continue
+
             # Same-token conflict detection — refuse a duplicate poll.
             fp = self._adapter_credential_fingerprint(adapter)
             if fp is not None:
