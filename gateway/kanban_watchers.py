@@ -11,6 +11,7 @@ behavior-neutral move that lifts ~1,000 LOC out of run.py.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import sqlite3
@@ -23,6 +24,322 @@ from agent.i18n import t
 # Match the logger run.py uses (logging.getLogger(__name__) where __name__ ==
 # "gateway.run") so extracted log records keep their original logger name.
 logger = logging.getLogger("gateway.run")
+MAX_SEND_FAILURES = 12
+_KANBAN_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+_KANBAN_VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
+
+
+def _kanban_subscriber_hash(sub: dict[str, Any]) -> str:
+    """Return a stable, non-reversible notification-subscriber identity."""
+    identity = "\0".join(
+        (
+            str(sub.get("platform") or "").casefold(),
+            str(sub.get("chat_id") or ""),
+            str(sub.get("thread_id") or ""),
+            str(sub.get("notifier_profile") or "").casefold(),
+        )
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def _kanban_subscription_route_task(
+    conn: sqlite3.Connection,
+    kb: Any,
+    task: Any,
+    subscription: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the same durable routing identity used by the control pulse.
+
+    Legacy tasks often have no native ``current_step_key`` and terminal or
+    blocked tasks clear ``current_run_id``. Preserve the already-derived lane
+    from subscription metadata and recover the latest run identity so the
+    gateway watcher cannot oscillate the row against the Kanban projection.
+    """
+    raw_metadata = subscription.get("delivery_metadata")
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    run_id = getattr(task, "current_run_id", None) or metadata.get("run_id")
+    if run_id is None:
+        latest = kb.latest_run(conn, str(task.id))
+        run_id = latest.id if latest is not None else None
+    lane = getattr(task, "current_step_key", None) or metadata.get("lane")
+    return {
+        "id": task.id,
+        "assignee": task.assignee,
+        "lane": lane,
+        "current_step_key": lane,
+        "current_run_id": run_id,
+        "idempotency_key": task.idempotency_key,
+        "correlation_id": metadata.get("correlation_id"),
+    }
+
+
+def _kanban_delivery_receipt(
+    *,
+    sub: dict[str, Any],
+    event: Any,
+    task: Any,
+    metadata: dict[str, Any],
+    message_id: Any,
+    sent_at: int,
+    artifact_outcome: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the redacted receipt persisted atomically by the Kanban ACK."""
+    return {
+        "delivery_id": str(metadata["delivery_id"]),
+        "subscriber_hash": str(metadata["subscriber_hash"]),
+        "event_id": int(event.id),
+        "kind": str(event.kind),
+        "run_id": getattr(event, "run_id", None),
+        "correlation_id": str(
+            metadata.get("correlation_id") or sub.get("task_id") or ""
+        ),
+        "profile": (
+            metadata.get("routing_profile")
+            or (getattr(task, "assignee", None) if task is not None else None)
+            or sub.get("notifier_profile")
+        ),
+        "lane": metadata.get("lane"),
+        "platform": str(sub.get("platform") or "").casefold(),
+        "destination_thread_id": str(
+            metadata.get("destination_thread_id")
+            or sub.get("thread_id")
+            or ""
+        ),
+        "transport_message_id": (
+            str(message_id) if message_id is not None else None
+        ),
+        "sent_at": int(sent_at),
+        "artifacts": artifact_outcome,
+    }
+
+
+def _kanban_send_result_is_ambiguous(result: Any) -> bool:
+    """Return whether a failed send may already have reached the transport."""
+    if getattr(result, "success", True) is not False:
+        return False
+    if getattr(result, "retryable", False) is True:
+        return False
+    marker = " ".join(
+        (
+            str(getattr(result, "error_kind", None) or ""),
+            str(getattr(result, "error", None) or ""),
+        )
+    ).casefold()
+    return "timeout" in marker or "timed out" in marker
+
+
+def _kanban_unknown_delivery_receipt(
+    *,
+    sub: dict[str, Any],
+    event: Any,
+    task: Any,
+    metadata: dict[str, Any],
+    observed_at: int,
+    error_kind: str,
+    artifact_manifest: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build a redacted, non-ACK receipt for an ambiguous send outcome."""
+    receipt = _kanban_delivery_receipt(
+        sub=sub,
+        event=event,
+        task=task,
+        metadata=metadata,
+        message_id=None,
+        sent_at=observed_at,
+        artifact_outcome=artifact_manifest or {
+            "attempted": 0, "delivered": 0, "failed": 0, "items": [],
+        },
+    )
+    receipt.pop("sent_at", None)
+    receipt.update(
+        {
+            "status": "delivery_unknown",
+            "observed_at": int(observed_at),
+            "error_kind": str(error_kind),
+            "retryable": False,
+        }
+    )
+    return receipt
+
+
+def _kanban_inflight_delivery_receipt(
+    *,
+    sub: dict[str, Any],
+    event: Any,
+    task: Any,
+    metadata: dict[str, Any],
+    observed_at: int,
+    artifact_manifest: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build the durable delivery intent persisted before transport I/O."""
+    receipt = _kanban_delivery_receipt(
+        sub=sub,
+        event=event,
+        task=task,
+        metadata=metadata,
+        message_id=None,
+        sent_at=observed_at,
+        artifact_outcome=artifact_manifest or {
+            "attempted": 0, "delivered": 0, "failed": 0, "items": [],
+        },
+    )
+    receipt.pop("sent_at", None)
+    receipt.update(
+        {
+            "status": "delivery_inflight",
+            "observed_at": int(observed_at),
+        }
+    )
+    return receipt
+
+
+def _kanban_artifact_admission(
+    adapter: Any,
+    event_payload: Optional[dict[str, Any]],
+    task: Any,
+) -> tuple[list[str], dict[str, Any], set[int]]:
+    """Resolve delivery candidates and tombstone rejected declarations.
+
+    Paths explicitly declared on the completion event are an input contract:
+    missing or unsafe files remain represented by redacted ``index``/``kind``
+    identities and fail admission. Paths merely discovered in prose keep the
+    legacy best-effort skip behavior.
+    """
+    candidates: list[str] = []
+    seen_safe_paths: set[str] = set()
+    manifest_items: list[dict[str, Any]] = []
+    declared_indices: set[int] = set()
+    extract_local_files = getattr(adapter, "extract_local_files", None)
+    from gateway.platforms.base import BasePlatformAdapter
+
+    def kind_for(path: str) -> str:
+        try:
+            ext = Path(path).suffix.lower()
+        except (OSError, RuntimeError, ValueError):
+            ext = ""
+        return (
+            "image"
+            if ext in _KANBAN_IMAGE_EXTS
+            else "video" if ext in _KANBAN_VIDEO_EXTS else "document"
+        )
+
+    def reject(*, kind: str, error_kind: str) -> None:
+        index = len(manifest_items)
+        declared_indices.add(index)
+        manifest_items.append(
+            {
+                "index": index,
+                "kind": kind,
+                "status": "rejected",
+                "error_kind": error_kind,
+            }
+        )
+
+    def add(path: str, *, declared: bool) -> None:
+        try:
+            expanded = os.path.expanduser(path) if path else ""
+        except (OSError, RuntimeError, ValueError):
+            expanded = ""
+            if declared:
+                reject(kind=kind_for(path), error_kind="artifact_not_allowed")
+            return
+        if not expanded:
+            if declared:
+                reject(kind="document", error_kind="artifact_invalid")
+            return
+        kind = kind_for(expanded)
+        if not os.path.isfile(expanded):
+            if declared:
+                reject(kind=kind, error_kind="artifact_missing")
+            return
+        safe_path = BasePlatformAdapter.validate_media_delivery_path(expanded)
+        if not safe_path:
+            if declared:
+                reject(kind=kind, error_kind="artifact_not_allowed")
+            return
+        canonical_key = os.path.normcase(os.path.realpath(safe_path))
+        if canonical_key in seen_safe_paths:
+            return
+        seen_safe_paths.add(canonical_key)
+        index = len(manifest_items)
+        candidates.append(safe_path)
+        manifest_items.append({"index": index, "kind": kind, "status": "pending"})
+        if declared:
+            declared_indices.add(index)
+
+    def add_embedded(value: Any) -> None:
+        if not isinstance(value, str) or not value or not callable(extract_local_files):
+            return
+        try:
+            paths = extract_local_files(value)[0]
+        except (TypeError, ValueError):
+            return
+        if isinstance(paths, (list, tuple)):
+            for path in paths:
+                if isinstance(path, str):
+                    add(path, declared=False)
+
+    if isinstance(event_payload, dict):
+        raw = event_payload.get("artifacts")
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str):
+                    add(item, declared=True)
+                else:
+                    reject(kind="document", error_kind="artifact_invalid")
+        elif raw is not None:
+            reject(kind="document", error_kind="artifact_invalid")
+        prose_raw = event_payload.get("prose_artifacts")
+        if isinstance(prose_raw, (list, tuple)):
+            for item in prose_raw:
+                if isinstance(item, str):
+                    add(item, declared=False)
+        add_embedded(event_payload.get("summary"))
+    if task is not None:
+        add_embedded(getattr(task, "result", None))
+
+    failed = sum(1 for item in manifest_items if item["status"] == "rejected")
+    return (
+        candidates,
+        {
+            "attempted": len(manifest_items),
+            "delivered": 0,
+            "failed": failed,
+            "items": manifest_items,
+        },
+        declared_indices,
+    )
+
+
+def _kanban_artifact_candidates(
+    adapter: Any,
+    event_payload: Optional[dict[str, Any]],
+    task: Any,
+) -> list[str]:
+    """Resolve safe candidates for direct legacy artifact-delivery callers."""
+    candidates, manifest, _declared_indices = _kanban_artifact_admission(
+        adapter, event_payload, task
+    )
+    return [] if int(manifest.get("failed") or 0) > 0 else candidates
+
+
+def _kanban_artifact_manifest(candidates: list[str]) -> dict[str, Any]:
+    """Return a redacted pre-send manifest with stable item identities."""
+    items = []
+    for index, path in enumerate(candidates):
+        ext = Path(path).suffix.lower()
+        kind = (
+            "image"
+            if ext in _KANBAN_IMAGE_EXTS
+            else "video" if ext in _KANBAN_VIDEO_EXTS else "document"
+        )
+        items.append({"index": index, "kind": kind, "status": "pending"})
+    return {
+        "attempted": len(items),
+        "delivered": 0,
+        "failed": 0,
+        "items": items,
+    }
 
 
 def _resolve_auto_decompose_settings(
@@ -183,17 +500,14 @@ class GatewayKanbanWatchersMixin:
         # task is genuinely done lets the cursor (advanced atomically by
         # claim_unseen_events_for_sub) handle dedup, and any retry-loop
         # event reaches the user.
-        # Per-subscription send-failure counter. Adapter.send raising
-        # means the chat is dead (deleted, bot kicked, etc.) — after N
-        # consecutive send failures the sub is dropped so we don't spin
-        # against a dead chat every 5 seconds forever.
+        # The in-memory counter is diagnostic only. The authoritative retry
+        # count is append-only in task_events and survives gateway restarts;
+        # at the threshold the subscription is retained with a non-expiring
+        # claim so the failure is visible without an infinite resend loop.
         # Raised from 3 to 12 (~60s at the 5s tick cadence): now that a
         # reported SendResult(success=False) also lands here (see the
         # delivery loop below), a transient Telegram/API outage of a few
-        # ticks must NOT permanently unsubscribe a live review-gate channel.
-        # A genuinely dead chat still drops, just ~60s later — a fine trade
-        # for an unattended gate where a false drop means silent work pileup.
-        MAX_SEND_FAILURES = 12
+        # ticks must NOT prematurely quarantine a live review-gate channel.
         sub_fail_counts: dict[tuple, int] = getattr(
             self, "_kanban_sub_fail_counts", {}
         )
@@ -334,16 +648,25 @@ class GatewayKanbanWatchersMixin:
                                             _next_event = _next_events[0]
                                             if isinstance(_next_event.payload, dict) and _next_event.payload.get("event_type"):
                                                 _event_type = str(_next_event.payload["event_type"])
+                                        _route_identity = _kanban_subscription_route_task(
+                                            conn, _kb, route_task, route_sub
+                                        )
+                                        if (
+                                            _event_type is not None
+                                            and route_task.current_step_key is None
+                                        ):
+                                            # A metadata lane is the previous
+                                            # destination, not a native task
+                                            # override. Let the subscriber's
+                                            # own next event_type reroute it;
+                                            # an explicit current_step_key
+                                            # still retains lane priority.
+                                            _route_identity["lane"] = None
+                                            _route_identity["current_step_key"] = None
+                                        _route_identity["event_type"] = _event_type
                                         _sync_task_subscription(
                                             conn,
-                                            {
-                                                "id": route_task.id,
-                                                "assignee": route_task.assignee,
-                                                "current_step_key": route_task.current_step_key,
-                                                "current_run_id": route_task.current_run_id,
-                                                "idempotency_key": route_task.idempotency_key,
-                                                "event_type": _event_type,
-                                            },
+                                            _route_identity,
                                             board_policy,
                                             subscription_key=(
                                                 route_sub["platform"],
@@ -473,6 +796,7 @@ class GatewayKanbanWatchersMixin:
                         sub["task_id"], sub["platform"],
                         sub["chat_id"], sub.get("thread_id") or "",
                     )
+                    delivery_receipt: Optional[dict[str, Any]] = None
                     for ev in d["events"]:
                         kind = ev.kind
                         # Identity prefix: attribute terminal pings to the
@@ -569,6 +893,23 @@ class GatewayKanbanWatchersMixin:
                         )
                         if sub.get("thread_id") and not metadata.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
+                        subscriber_hash = _kanban_subscriber_hash(sub)
+                        metadata["subscriber_hash"] = subscriber_hash
+                        # A logical delivery belongs to one event AND one
+                        # subscriber. Keep task/event as the suffix for
+                        # operator legibility while preventing two authorized
+                        # subscribers from sharing an idempotency identity.
+                        metadata["delivery_id"] = (
+                            f"kanban:{board_slug or 'default'}:"
+                            f"subscriber:{subscriber_hash}:"
+                            f"{sub['task_id']}:{ev.id}"
+                        )
+                        metadata.setdefault(
+                            "correlation_id", sub["task_id"]
+                        )
+                        metadata.setdefault(
+                            "destination_thread_id", sub.get("thread_id") or ""
+                        )
                         if metadata.get("routing_origin") == "kanban":
                             # Event identity is transport metadata, not only
                             # presentation text.  The event's run_id is more
@@ -577,16 +918,6 @@ class GatewayKanbanWatchersMixin:
                             metadata["task_id"] = sub["task_id"]
                             if getattr(ev, "run_id", None) is not None:
                                 metadata["run_id"] = ev.run_id
-                            metadata.setdefault("correlation_id", sub["task_id"])
-                            metadata.setdefault("destination_thread_id", sub.get("thread_id") or "")
-                            # Stable across lease expiry/retry. Transports that
-                            # support idempotency can use this as their key;
-                            # logs/fakes can prove that a retry is the same
-                            # logical delivery rather than a new notification.
-                            metadata["delivery_id"] = (
-                                f"kanban:{board_slug or 'default'}:"
-                                f"{sub['task_id']}:{ev.id}"
-                            )
                             identity = [f"task={metadata['task_id']}"]
                             if metadata.get("run_id") is not None:
                                 identity.append(f"run={metadata['run_id']}")
@@ -611,7 +942,121 @@ class GatewayKanbanWatchersMixin:
                         # creator is woken via the self-post below instead.
                         from gateway.wake import adapter_supports_push
 
-                        if not adapter_supports_push(adapter):
+                        push_supported = adapter_supports_push(adapter)
+                        artifact_candidates: list[str] = []
+                        artifact_manifest = _kanban_artifact_manifest([])
+                        declared_artifact_indices: set[int] = set()
+                        if kind == "completed":
+                            (
+                                artifact_candidates,
+                                artifact_manifest,
+                                declared_artifact_indices,
+                            ) = _kanban_artifact_admission(
+                                adapter, getattr(ev, "payload", None), task
+                            )
+                        unsupported_declared = bool(
+                            not push_supported
+                            and any(
+                                item.get("index") in declared_artifact_indices
+                                and item.get("status") == "pending"
+                                for item in artifact_manifest["items"]
+                            )
+                        )
+                        if unsupported_declared:
+                            for item in artifact_manifest["items"]:
+                                if (
+                                    item.get("index") in declared_artifact_indices
+                                    and item.get("status") == "pending"
+                                ):
+                                    item.update(
+                                        {
+                                            "status": "rejected",
+                                            "error_kind": "artifact_transport_unsupported",
+                                        }
+                                    )
+                            artifact_manifest["failed"] = sum(
+                                1
+                                for item in artifact_manifest["items"]
+                                if item.get("status") == "rejected"
+                            )
+                        if int(artifact_manifest.get("failed") or 0) > 0:
+                            # An explicit deliverable is part of the completion
+                            # contract. Persist its redacted tombstone and make
+                            # the lease non-reclaimable before any text send or
+                            # wake self-post can misrepresent text-only success.
+                            admission_intent = _kanban_inflight_delivery_receipt(
+                                sub=sub,
+                                event=ev,
+                                task=task,
+                                metadata=metadata,
+                                observed_at=int(time.time()),
+                                artifact_manifest=artifact_manifest,
+                            )
+                            try:
+                                intent_persisted = await asyncio.to_thread(
+                                    self._kanban_mark_inflight,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    admission_intent,
+                                )
+                            except Exception as intent_exc:
+                                intent_persisted = False
+                                logger.warning(
+                                    "kanban notifier: failed to persist artifact admission "
+                                    "intent for %s error_type=%s; transport not called",
+                                    sub["task_id"],
+                                    type(intent_exc).__name__,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_rewind,
+                                    sub,
+                                    d["cursor"],
+                                    d.get("old_cursor", 0),
+                                    board_slug,
+                                    d.get("claim_token"),
+                                )
+                            if not intent_persisted:
+                                break
+                            rejected_receipt = dict(admission_intent)
+                            rejected_receipt.update(
+                                {
+                                    "status": "delivery_incomplete",
+                                    "observed_at": int(time.time()),
+                                    "error_kind": (
+                                        "artifact_transport_unsupported"
+                                        if unsupported_declared
+                                        else "artifact_admission_failed"
+                                    ),
+                                }
+                            )
+                            try:
+                                quarantined = await asyncio.to_thread(
+                                    self._kanban_mark_unknown,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    rejected_receipt,
+                                )
+                            except Exception as quarantine_exc:
+                                quarantined = False
+                                logger.warning(
+                                    "kanban notifier: failed to persist rejected artifact "
+                                    "state for %s error_type=%s; inflight retained",
+                                    sub["task_id"],
+                                    type(quarantine_exc).__name__,
+                                )
+                            logger.warning(
+                                "kanban notifier: explicit artifact admission failed for "
+                                "%s rejected=%d; transport blocked quarantined=%s",
+                                sub["task_id"],
+                                int(artifact_manifest.get("failed") or 0),
+                                quarantined,
+                            )
+                            break
+                        if not push_supported:
                             logger.debug(
                                 "kanban notifier: adapter %s has no push "
                                 "channel; skipping text ping for %s, relying "
@@ -623,6 +1068,45 @@ class GatewayKanbanWatchersMixin:
                             # so the counter is resolved (reset or bumped) by
                             # the self-post outcome, not by skipping the send.
                             continue
+                        intent_receipt = _kanban_inflight_delivery_receipt(
+                            sub=sub,
+                            event=ev,
+                            task=task,
+                            metadata=metadata,
+                            observed_at=int(time.time()),
+                            artifact_manifest=artifact_manifest,
+                        )
+                        try:
+                            intent_persisted = await asyncio.to_thread(
+                                self._kanban_mark_inflight,
+                                sub,
+                                ev.id,
+                                board_slug,
+                                d.get("claim_token"),
+                                intent_receipt,
+                            )
+                        except Exception as intent_exc:
+                            intent_persisted = False
+                            logger.warning(
+                                "kanban notifier: failed to persist delivery intent for "
+                                "%s error_type=%s; transport not called",
+                                sub["task_id"],
+                                type(intent_exc).__name__,
+                            )
+                            # If the transaction failed before commit this
+                            # releases the finite lease. If commit succeeded but
+                            # its result was lost, ordinary release refuses the
+                            # now non-expiring inflight claim, preserving safety.
+                            await asyncio.to_thread(
+                                self._kanban_rewind,
+                                sub,
+                                d["cursor"],
+                                d.get("old_cursor", 0),
+                                board_slug,
+                                d.get("claim_token"),
+                            )
+                        if not intent_persisted:
+                            break
                         try:
                             _send_res = await asyncio.wait_for(
                                 adapter.send(sub["chat_id"], msg, metadata=metadata),
@@ -636,10 +1120,50 @@ class GatewayKanbanWatchersMixin:
                             # None (or anything non-SendResult shaped) keep
                             # the legacy "no exception == delivered" contract.
                             if getattr(_send_res, "success", True) is False:
+                                if _kanban_send_result_is_ambiguous(_send_res):
+                                    unknown_receipt = _kanban_unknown_delivery_receipt(
+                                        sub=sub,
+                                        event=ev,
+                                        task=task,
+                                        metadata=metadata,
+                                        observed_at=int(time.time()),
+                                        error_kind=(
+                                            getattr(_send_res, "error_kind", None)
+                                            or "ambiguous_timeout"
+                                        ),
+                                        artifact_manifest=artifact_manifest,
+                                    )
+                                    try:
+                                        quarantined = await asyncio.to_thread(
+                                            self._kanban_mark_unknown,
+                                            sub,
+                                            ev.id,
+                                            board_slug,
+                                            d.get("claim_token"),
+                                            unknown_receipt,
+                                        )
+                                    except Exception as quarantine_exc:
+                                        quarantined = False
+                                        logger.warning(
+                                            "kanban notifier: failed to persist ambiguous "
+                                            "delivery state for %s error_type=%s; lease retained",
+                                            sub["task_id"], type(quarantine_exc).__name__,
+                                        )
+                                    logger.warning(
+                                        "kanban notifier: ambiguous transport outcome for %s; "
+                                        "automatic retry quarantined=%s",
+                                        sub["task_id"], quarantined,
+                                    )
+                                    # Never release an ambiguous lease: the
+                                    # transport may already have accepted the
+                                    # message. The durable unknown state blocks
+                                    # automatic replay pending reconciliation.
+                                    break
                                 raise RuntimeError(
                                     "adapter send() reported failure: "
                                     f"{getattr(_send_res, 'error', None) or 'unknown error'}"
                                 )
+                            sent_at = int(time.time())
                             logger.debug(
                                 "kanban notifier: delivered %s event for %s to %s/%s on board %s",
                                 kind, sub["task_id"], platform_str, sub["chat_id"], board_slug,
@@ -653,51 +1177,199 @@ class GatewayKanbanWatchersMixin:
                             # ``send_document`` / ``send_image_file`` uploads
                             # them. Only fires on the ``completed`` event so
                             # we never spam attachments on retries.
+                            artifact_outcome: dict[str, Any] = {
+                                "attempted": 0,
+                                "delivered": 0,
+                                "failed": 0,
+                                "items": [],
+                            }
                             if kind == "completed":
                                 try:
-                                    await asyncio.wait_for(
+                                    artifact_outcome = await asyncio.wait_for(
                                         self._deliver_kanban_artifacts(
                                             adapter=adapter,
                                             chat_id=sub["chat_id"],
                                             metadata=metadata,
                                             event_payload=getattr(ev, "payload", None),
                                             task=task,
+                                            candidates=artifact_candidates,
                                         ),
                                         timeout=30,
                                     )
                                 except Exception as art_exc:
-                                    logger.debug(
-                                        "kanban notifier: artifact delivery for %s failed: %s",
-                                        sub["task_id"], art_exc,
+                                    # The text send succeeded, so do not retry
+                                    # the whole event and duplicate it. Persist
+                                    # a redacted incomplete/unknown outcome so
+                                    # qualification cannot mistake a missing
+                                    # attachment for an ACKed success.
+                                    artifact_items = [
+                                        {
+                                            **item,
+                                            "status": "failed",
+                                            "error_kind": type(art_exc).__name__,
+                                        }
+                                        for item in artifact_manifest["items"]
+                                    ]
+                                    artifact_outcome = {
+                                        "attempted": len(artifact_items),
+                                        "delivered": 0,
+                                        "failed": len(artifact_items),
+                                        "items": artifact_items,
+                                    }
+                                    logger.warning(
+                                        "kanban notifier: artifact delivery for %s failed "
+                                        "error_type=%s",
+                                        sub["task_id"], type(art_exc).__name__,
                                     )
+                            if int(artifact_outcome.get("failed") or 0) > 0:
+                                # The text notification is already known to
+                                # have succeeded, but the completed event is
+                                # not fully delivered until every declared
+                                # artifact succeeds. Never ACK (and therefore
+                                # never terminal-clean) this partial outcome.
+                                # Quarantine it durably instead of rewinding:
+                                # a blind retry would duplicate the text and
+                                # any artifact parts that did succeed.
+                                incomplete_receipt = _kanban_delivery_receipt(
+                                    sub=sub,
+                                    event=ev,
+                                    task=task,
+                                    metadata=metadata,
+                                    message_id=getattr(
+                                        _send_res, "message_id", None
+                                    ),
+                                    sent_at=sent_at,
+                                    artifact_outcome=artifact_outcome,
+                                )
+                                incomplete_receipt.update(
+                                    {
+                                        "status": "delivery_incomplete",
+                                        "observed_at": int(time.time()),
+                                        "error_kind": "artifact_delivery_failed",
+                                        "retryable": False,
+                                    }
+                                )
+                                try:
+                                    quarantined = await asyncio.to_thread(
+                                        self._kanban_mark_unknown,
+                                        sub,
+                                        ev.id,
+                                        board_slug,
+                                        d.get("claim_token"),
+                                        incomplete_receipt,
+                                    )
+                                except Exception as quarantine_exc:
+                                    quarantined = False
+                                    logger.warning(
+                                        "kanban notifier: failed to persist incomplete "
+                                        "artifact delivery for %s error_type=%s",
+                                        sub["task_id"],
+                                        type(quarantine_exc).__name__,
+                                    )
+                                logger.warning(
+                                    "kanban notifier: incomplete artifact delivery for "
+                                    "%s quarantined=%s; event not ACKed",
+                                    sub["task_id"],
+                                    quarantined,
+                                )
+                                # Keep the claimed cursor and subscription.
+                                # mark_notify_event_lease_unknown makes the
+                                # lease non-reclaimable when persistence won.
+                                break
+                            delivery_receipt = _kanban_delivery_receipt(
+                                sub=sub,
+                                event=ev,
+                                task=task,
+                                metadata=metadata,
+                                message_id=getattr(_send_res, "message_id", None),
+                                sent_at=sent_at,
+                                artifact_outcome=artifact_outcome,
+                            )
                             # Reset the failure counter on success.
                             sub_fail_counts.pop(sub_key, None)
+                        except asyncio.TimeoutError:
+                            unknown_receipt = _kanban_unknown_delivery_receipt(
+                                sub=sub,
+                                event=ev,
+                                task=task,
+                                metadata=metadata,
+                                observed_at=int(time.time()),
+                                error_kind="ambiguous_timeout",
+                                artifact_manifest=artifact_manifest,
+                            )
+                            try:
+                                quarantined = await asyncio.to_thread(
+                                    self._kanban_mark_unknown,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    unknown_receipt,
+                                )
+                            except Exception as quarantine_exc:
+                                quarantined = False
+                                logger.warning(
+                                    "kanban notifier: failed to persist timeout state "
+                                    "for %s error_type=%s; lease retained",
+                                    sub["task_id"], type(quarantine_exc).__name__,
+                                )
+                            logger.warning(
+                                "kanban notifier: send timed out ambiguously for %s; "
+                                "automatic retry quarantined=%s",
+                                sub["task_id"], quarantined,
+                            )
+                            break
                         except Exception as exc:
-                            fails = sub_fail_counts.get(sub_key, 0) + 1
+                            failed_receipt = dict(intent_receipt)
+                            failed_receipt.update(
+                                {
+                                    "status": "delivery_failed",
+                                    "observed_at": int(time.time()),
+                                    "error_kind": type(exc).__name__,
+                                }
+                            )
+                            try:
+                                failure_state, fails = await asyncio.to_thread(
+                                    self._kanban_record_failure,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    failed_receipt,
+                                    MAX_SEND_FAILURES,
+                                )
+                            except Exception as release_exc:
+                                failure_state = "stale"
+                                fails = sub_fail_counts.get(sub_key, 0) + 1
+                                logger.warning(
+                                    "kanban notifier: failed to record definite delivery "
+                                    "failure for %s error_type=%s; inflight retained",
+                                    sub["task_id"],
+                                    type(release_exc).__name__,
+                                )
                             sub_fail_counts[sub_key] = fails
                             logger.warning(
                                 "kanban notifier: send failed for %s on %s "
-                                "(attempt %d/%d): %s",
+                                "(durable attempt %d/%d): %s",
                                 sub["task_id"], platform_str, fails,
                                 MAX_SEND_FAILURES, exc,
                             )
-                            if fails >= MAX_SEND_FAILURES:
+                            if failure_state == "exhausted":
                                 logger.warning(
-                                    "kanban notifier: quarantining durable delivery "
-                                    "%s on %s after %d consecutive send failures; "
-                                    "subscription retained for recovery",
+                                    "kanban notifier: durable delivery %s on %s "
+                                    "exhausted after %d failures; subscription and "
+                                    "non-expiring claim retained for recovery",
                                     sub["task_id"], platform_str, fails,
                                 )
-                            await asyncio.to_thread(
-                                self._kanban_rewind,
-                                sub,
-                                d["cursor"],
-                                d.get("old_cursor", 0),
-                                board_slug,
-                                d.get("claim_token"),
-                            )
+                            elif failure_state != "released":
+                                logger.warning(
+                                    "kanban notifier: delivery intent for %s remains "
+                                    "non-reclaimable pending reconciliation",
+                                    sub["task_id"],
+                                )
                             # Never delete a failed delivery. A later tick can
-                            # retry after transport/operator recovery.
+                            # retry only after the definite failure transition
+                            # released the exact inflight intent.
                             break
                     else:
                         # All text pings delivered (or intentionally skipped
@@ -747,9 +1419,44 @@ class GatewayKanbanWatchersMixin:
 
                         if not _is_push_adapter and _wake_kinds and _session_key:
                             # Wake self-post IS the delivery on this path —
-                            # it must succeed BEFORE the cursor advances.
+                            # persist the same non-reclaimable intent used by
+                            # push sends before the external self-post.
                             from gateway.wake import deliver_wake
 
+                            wake_intent_receipt = _kanban_inflight_delivery_receipt(
+                                sub=sub,
+                                event=ev,
+                                task=task,
+                                metadata=metadata,
+                                observed_at=int(time.time()),
+                            )
+                            try:
+                                wake_intent_persisted = await asyncio.to_thread(
+                                    self._kanban_mark_inflight,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    wake_intent_receipt,
+                                )
+                            except Exception as intent_exc:
+                                wake_intent_persisted = False
+                                logger.warning(
+                                    "kanban notifier: failed to persist wake intent for "
+                                    "%s error_type=%s; self-post not called",
+                                    sub["task_id"],
+                                    type(intent_exc).__name__,
+                                )
+                                await asyncio.to_thread(
+                                    self._kanban_rewind,
+                                    sub,
+                                    d["cursor"],
+                                    d.get("old_cursor", 0),
+                                    board_slug,
+                                    d.get("claim_token"),
+                                )
+                            if not wake_intent_persisted:
+                                continue
                             try:
                                 await asyncio.wait_for(
                                     deliver_wake(
@@ -763,43 +1470,113 @@ class GatewayKanbanWatchersMixin:
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
                                 )
+                                delivery_receipt = _kanban_delivery_receipt(
+                                    sub=sub,
+                                    event=ev,
+                                    task=task,
+                                    metadata=metadata,
+                                    message_id=f"session-wake:{ev.id}",
+                                    sent_at=int(time.time()),
+                                    artifact_outcome={
+                                        "attempted": 0,
+                                        "delivered": 0,
+                                        "failed": 0,
+                                        "items": [],
+                                    },
+                                )
                                 sub_fail_counts.pop(sub_key, None)
+                            except asyncio.TimeoutError:
+                                unknown_receipt = dict(wake_intent_receipt)
+                                unknown_receipt.update(
+                                    {
+                                        "status": "delivery_unknown",
+                                        "observed_at": int(time.time()),
+                                        "error_kind": "wake_timeout",
+                                    }
+                                )
+                                try:
+                                    quarantined = await asyncio.to_thread(
+                                        self._kanban_mark_unknown,
+                                        sub,
+                                        ev.id,
+                                        board_slug,
+                                        d.get("claim_token"),
+                                        unknown_receipt,
+                                    )
+                                except Exception as quarantine_exc:
+                                    quarantined = False
+                                    logger.warning(
+                                        "kanban notifier: failed to persist ambiguous "
+                                        "wake timeout for %s error_type=%s; intent retained",
+                                        sub["task_id"],
+                                        type(quarantine_exc).__name__,
+                                    )
+                                logger.warning(
+                                    "kanban notifier: wake timed out ambiguously for %s; "
+                                    "automatic retry quarantined=%s",
+                                    sub["task_id"], quarantined,
+                                )
+                                continue
                             except Exception as _wk_err:
-                                fails = sub_fail_counts.get(sub_key, 0) + 1
+                                failed_receipt = dict(wake_intent_receipt)
+                                failed_receipt.update(
+                                    {
+                                        "status": "delivery_failed",
+                                        "observed_at": int(time.time()),
+                                        "error_kind": type(_wk_err).__name__,
+                                    }
+                                )
+                                try:
+                                    failure_state, fails = await asyncio.to_thread(
+                                        self._kanban_record_failure,
+                                        sub,
+                                        ev.id,
+                                        board_slug,
+                                        d.get("claim_token"),
+                                        failed_receipt,
+                                        MAX_SEND_FAILURES,
+                                    )
+                                except Exception as failure_exc:
+                                    failure_state = "stale"
+                                    fails = sub_fail_counts.get(sub_key, 0) + 1
+                                    logger.warning(
+                                        "kanban notifier: failed to record wake failure "
+                                        "for %s error_type=%s; inflight retained",
+                                        sub["task_id"],
+                                        type(failure_exc).__name__,
+                                    )
                                 sub_fail_counts[sub_key] = fails
                                 logger.warning(
-                                    "kanban notifier: wake self-post failed "
-                                    "for %s (attempt %d/%d): %s",
+                                    "kanban notifier: wake self-post failed for %s "
+                                    "(durable attempt %d/%d): %s",
                                     sub["task_id"], fails,
                                     MAX_SEND_FAILURES, _wk_err, exc_info=True,
                                 )
-                                if fails >= MAX_SEND_FAILURES:
+                                if failure_state == "exhausted":
                                     logger.warning(
-                                        "kanban notifier: quarantining durable wake "
-                                        "%s on %s after %d consecutive failures; "
-                                        "subscription retained for recovery",
+                                        "kanban notifier: durable wake %s on %s exhausted "
+                                        "after %d failures; non-expiring claim retained",
                                         sub["task_id"], platform_str, fails,
                                     )
-                                # Rewind the pre-send claim so the next tick
-                                # retries the self-post — the event is NOT lost.
-                                await asyncio.to_thread(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                    d.get("claim_token"),
-                                )
                                 continue
 
                         # Delivery complete (text ping for push adapters, wake
                         # self-post for non-push): advance cursor. The cursor
                         # is the dedup mechanism — it prevents re-delivery
                         # of the same event on subsequent ticks.
-                        acknowledged = await asyncio.to_thread(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
-                            d.get("claim_token"),
-                        )
+                        try:
+                            acknowledged = await asyncio.to_thread(
+                                self._kanban_advance, sub, d["cursor"], board_slug,
+                                d.get("claim_token"), delivery_receipt,
+                            )
+                        except Exception as ack_exc:
+                            acknowledged = False
+                            logger.warning(
+                                "kanban notifier: local ACK raised after send for %s "
+                                "error_type=%s; attempting durable quarantine",
+                                sub["task_id"],
+                                type(ack_exc).__name__,
+                            )
                         if not acknowledged:
                             # The lease may have expired or changed owner while
                             # the external send was in flight. Never remove the
@@ -809,6 +1586,42 @@ class GatewayKanbanWatchersMixin:
                                 "kanban notifier: delivery sent but lease ACK lost for %s; "
                                 "subscription retained (delivery_id remains stable)",
                                 sub["task_id"],
+                            )
+                            # A successful external send followed by a lost
+                            # local ACK has an ambiguous overall outcome. Try
+                            # to convert the still-owned lease into a durable,
+                            # non-reclaimable quarantine so expiry cannot
+                            # blindly repost the same Telegram message.
+                            ack_failed_receipt = dict(delivery_receipt or {})
+                            ack_failed_receipt.update(
+                                {
+                                    "status": "delivery_unknown",
+                                    "observed_at": int(time.time()),
+                                    "error_kind": "local_ack_failed",
+                                    "retryable": False,
+                                }
+                            )
+                            try:
+                                quarantined = await asyncio.to_thread(
+                                    self._kanban_mark_unknown,
+                                    sub,
+                                    ev.id,
+                                    board_slug,
+                                    d.get("claim_token"),
+                                    ack_failed_receipt,
+                                )
+                            except Exception as quarantine_exc:
+                                quarantined = False
+                                logger.warning(
+                                    "kanban notifier: failed to quarantine lost ACK "
+                                    "for %s error_type=%s",
+                                    sub["task_id"],
+                                    type(quarantine_exc).__name__,
+                                )
+                            logger.warning(
+                                "kanban notifier: lost ACK quarantine for %s persisted=%s",
+                                sub["task_id"],
+                                quarantined,
                             )
                             continue
                         if not _is_push_adapter:
@@ -883,9 +1696,19 @@ class GatewayKanbanWatchersMixin:
                                     sub["task_id"], _wk_err, exc_info=True,
                                 )
                         if task_terminal:
-                            await asyncio.to_thread(
-                                self._kanban_unsub, sub, board_slug,
+                            removed = await asyncio.to_thread(
+                                self._kanban_unsub,
+                                sub,
+                                d["cursor"],
+                                TERMINAL_KINDS,
+                                board_slug,
                             )
+                            if not removed:
+                                logger.info(
+                                    "kanban notifier: terminal cleanup CAS retained "
+                                    "subscription for %s",
+                                    sub["task_id"],
+                                )
             except Exception as exc:
                 logger.warning("kanban notifier tick failed: %s", exc)
             # Sleep with cancellation checks.
@@ -897,6 +1720,7 @@ class GatewayKanbanWatchersMixin:
     def _kanban_advance(
         self, sub: dict, cursor: int, board: Optional[str] = None,
         claim_token: Optional[str] = None,
+        receipt: Optional[dict[str, Any]] = None,
     ) -> bool:
         """Sync helper: advance a subscription's cursor. Runs in to_thread.
 
@@ -915,6 +1739,7 @@ class GatewayKanbanWatchersMixin:
                     thread_id=sub.get("thread_id") or "",
                     claim_token=claim_token,
                     new_cursor=cursor,
+                    receipt=receipt,
                 )
             else:
                 _kb.advance_notify_cursor(
@@ -929,16 +1754,139 @@ class GatewayKanbanWatchersMixin:
         finally:
             conn.close()
 
-    def _kanban_unsub(self, sub: dict, board: Optional[str] = None) -> None:
+    def _kanban_mark_unknown(
+        self,
+        sub: dict,
+        event_id: int,
+        board: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        receipt: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Persist an ambiguous external send without ACKing or releasing it."""
+        if not claim_token:
+            return False
         from hermes_cli import kanban_db as _kb
+
         conn = _kb.connect(board=board)
         try:
-            _kb.remove_notify_sub(
+            return _kb.mark_notify_event_lease_unknown(
                 conn,
                 task_id=sub["task_id"],
                 platform=sub["platform"],
                 chat_id=sub["chat_id"],
                 thread_id=sub.get("thread_id") or "",
+                claim_token=claim_token,
+                event_id=event_id,
+                receipt=receipt,
+            )
+        finally:
+            conn.close()
+
+    def _kanban_mark_inflight(
+        self,
+        sub: dict,
+        event_id: int,
+        board: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        receipt: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Persist a non-expiring delivery intent before transport I/O."""
+        if not claim_token or receipt is None:
+            return False
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board)
+        try:
+            return _kb.mark_notify_event_lease_inflight(
+                conn,
+                task_id=sub["task_id"],
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                claim_token=claim_token,
+                event_id=event_id,
+                receipt=receipt,
+            )
+        finally:
+            conn.close()
+
+    def _kanban_release_inflight(
+        self,
+        sub: dict,
+        event_id: int,
+        board: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        receipt: Optional[dict[str, Any]] = None,
+    ) -> bool:
+        """Resolve a durable intent after a definite transport failure."""
+        if not claim_token or receipt is None:
+            return False
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board)
+        try:
+            return _kb.release_notify_event_lease_inflight(
+                conn,
+                task_id=sub["task_id"],
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                claim_token=claim_token,
+                event_id=event_id,
+                receipt=receipt,
+            )
+        finally:
+            conn.close()
+
+    def _kanban_record_failure(
+        self,
+        sub: dict,
+        event_id: int,
+        board: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        receipt: Optional[dict[str, Any]] = None,
+        max_failures: int = MAX_SEND_FAILURES,
+    ) -> tuple[str, int]:
+        """Count one definite failure durably and release or exhaust it."""
+        if not claim_token or receipt is None:
+            return "stale", 0
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect(board=board)
+        try:
+            return _kb.record_notify_event_lease_failure(
+                conn,
+                task_id=sub["task_id"],
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                claim_token=claim_token,
+                event_id=event_id,
+                receipt=receipt,
+                max_failures=max_failures,
+            )
+        finally:
+            conn.close()
+
+    def _kanban_unsub(
+        self,
+        sub: dict,
+        expected_cursor: int,
+        kinds: tuple[str, ...],
+        board: Optional[str] = None,
+    ) -> bool:
+        """Remove a terminal sub only if its ACKed state is still unchanged."""
+        from hermes_cli import kanban_db as _kb
+        conn = _kb.connect(board=board)
+        try:
+            return _kb.remove_notify_sub_if_delivered(
+                conn,
+                task_id=sub["task_id"],
+                platform=sub["platform"],
+                chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "",
+                expected_cursor=expected_cursor,
+                kinds=kinds,
             )
         finally:
             conn.close()
@@ -985,7 +1933,8 @@ class GatewayKanbanWatchersMixin:
         metadata: dict,
         event_payload: Optional[dict],
         task,
-    ) -> None:
+        candidates: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
         """Upload artifact files referenced by a completed kanban task.
 
         Workers passing ``kanban_complete(artifacts=[...])`` ship absolute
@@ -998,93 +1947,131 @@ class GatewayKanbanWatchersMixin:
           2. ``event_payload['summary']`` (truncated first line)
           3. ``task.result`` (legacy fallback)
 
-        Files are deduplicated, missing files are silently skipped (the
-        path may have been mentioned for reference only), and delivery
-        errors are logged but do not break the notifier loop.
+        Files are deduplicated and missing files are silently skipped (the
+        path may have been mentioned for reference only). The returned
+        outcome deliberately contains no local path or user-controlled error
+        text; it is safe to persist in a durable notification receipt.
         """
         from pathlib import Path as _Path
 
-        candidates: list[str] = []
-        seen: set[str] = set()
-
-        def _add(path: str) -> None:
-            if not path:
-                return
-            expanded = os.path.expanduser(path)
-            if expanded in seen:
-                return
-            if not os.path.isfile(expanded):
-                return
-            seen.add(expanded)
-            candidates.append(expanded)
-
-        # 1. Explicit artifacts list in payload.
-        if isinstance(event_payload, dict):
-            raw = event_payload.get("artifacts")
-            if isinstance(raw, (list, tuple)):
-                for item in raw:
-                    if isinstance(item, str):
-                        _add(item)
-
-            # 2. Paths embedded in the payload summary.
-            summary = event_payload.get("summary")
-            if isinstance(summary, str) and summary:
-                paths, _ = adapter.extract_local_files(summary)
-                for p in paths:
-                    _add(p)
-
-        # 3. Legacy: paths embedded in task.result.
-        if task is not None and getattr(task, "result", None):
-            result_text = str(task.result)
-            paths, _ = adapter.extract_local_files(result_text)
-            for p in paths:
-                _add(p)
-
+        outcome: dict[str, Any] = {
+            "attempted": 0,
+            "delivered": 0,
+            "failed": 0,
+            "items": [],
+        }
+        if candidates is None:
+            candidates = _kanban_artifact_candidates(adapter, event_payload, task)
+        else:
+            # Freeze the exact pre-send snapshot whose redacted identities were
+            # persisted in the inflight intent. Re-resolving here could drift
+            # after the text send and invalidate operator reconciliation.
+            candidates = list(candidates)
         if not candidates:
-            return
-
-        from gateway.platforms.base import BasePlatformAdapter
-        candidates = BasePlatformAdapter.filter_local_delivery_paths(candidates)
-        if not candidates:
-            return
-
-        _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
-        _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
+            return outcome
 
         from urllib.parse import quote as _quote
 
-        # Partition images so they ride a single send_multiple_images call
-        # on platforms that support batch image uploads (Signal/Slack RPCs).
-        image_paths = [p for p in candidates if _Path(p).suffix.lower() in _IMAGE_EXTS]
-        other_paths = [p for p in candidates if _Path(p).suffix.lower() not in _IMAGE_EXTS]
+        # Partition images so they ride a single send_multiple_images call on
+        # platforms that support batch uploads. Indexes, not paths, are the
+        # durable identities exposed in the receipt.
+        indexed = list(enumerate(candidates))
+        image_items = [
+            (index, path)
+            for index, path in indexed
+            if _Path(path).suffix.lower() in _KANBAN_IMAGE_EXTS
+        ]
+        other_items = [
+            (index, path)
+            for index, path in indexed
+            if _Path(path).suffix.lower() not in _KANBAN_IMAGE_EXTS
+        ]
 
-        if image_paths:
+        def _record(
+            *,
+            indexes: list[int],
+            kind: str,
+            result: Any = None,
+            error: Optional[BaseException] = None,
+        ) -> None:
+            success = error is None and getattr(result, "success", True) is not False
+            message_id = getattr(result, "message_id", None) if success else None
+            if error is not None:
+                error_kind = type(error).__name__
+            elif success:
+                error_kind = None
+            else:
+                error_kind = getattr(result, "error_kind", None) or "send_failed"
+            outcome["attempted"] += len(indexes)
+            outcome["delivered" if success else "failed"] += len(indexes)
+            for index in indexes:
+                item: dict[str, Any] = {
+                    "index": int(index),
+                    "kind": kind,
+                    "status": "delivered" if success else "failed",
+                }
+                if message_id is not None:
+                    item["transport_message_id"] = str(message_id)
+                if error_kind is not None:
+                    item["error_kind"] = str(error_kind)
+                outcome["items"].append(item)
+
+        if image_items:
             try:
-                batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                await adapter.send_multiple_images(
+                batch = [(f"file://{_quote(path)}", "") for _, path in image_items]
+                result = await adapter.send_multiple_images(
                     chat_id=chat_id, images=batch, metadata=metadata,
                 )
+                _record(
+                    indexes=[index for index, _ in image_items],
+                    kind="image",
+                    result=result,
+                )
+                if getattr(result, "success", True) is False:
+                    logger.warning(
+                        "kanban notifier: image batch upload reported failure "
+                        "error_kind=%s",
+                        getattr(result, "error_kind", None) or "send_failed",
+                    )
             except Exception as exc:
+                _record(
+                    indexes=[index for index, _ in image_items],
+                    kind="image",
+                    error=exc,
+                )
                 logger.warning(
-                    "kanban notifier: image batch upload failed: %s", exc,
+                    "kanban notifier: image batch upload failed error_type=%s",
+                    type(exc).__name__,
                 )
 
-        for path in other_paths:
+        for index, path in other_items:
             ext = _Path(path).suffix.lower()
+            kind = "video" if ext in _KANBAN_VIDEO_EXTS else "document"
             try:
-                if ext in _VIDEO_EXTS:
-                    await adapter.send_video(
+                if ext in _KANBAN_VIDEO_EXTS:
+                    result = await adapter.send_video(
                         chat_id=chat_id, video_path=path, metadata=metadata,
                     )
                 else:
-                    await adapter.send_document(
+                    result = await adapter.send_document(
                         chat_id=chat_id, file_path=path, metadata=metadata,
                     )
+                _record(indexes=[index], kind=kind, result=result)
+                if getattr(result, "success", True) is False:
+                    logger.warning(
+                        "kanban notifier: artifact upload reported failure "
+                        "index=%d kind=%s error_kind=%s",
+                        index, kind,
+                        getattr(result, "error_kind", None) or "send_failed",
+                    )
             except Exception as exc:
+                _record(indexes=[index], kind=kind, error=exc)
                 logger.warning(
-                    "kanban notifier: artifact upload (%s) failed: %s",
-                    path, exc,
+                    "kanban notifier: artifact upload failed "
+                    "index=%d kind=%s error_type=%s",
+                    index, kind, type(exc).__name__,
                 )
+        return outcome
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Embedded kanban dispatcher — one tick every `dispatch_interval_seconds`.

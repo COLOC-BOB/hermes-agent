@@ -449,6 +449,8 @@ def discover_profile_capabilities(
 
     skill_roots = [home / "skills"]
     external = raw_config.get("skills", {}).get("external_dirs", []) if isinstance(raw_config.get("skills"), Mapping) else []
+    if isinstance(external, (str, os.PathLike)):
+        external = [external]
     if isinstance(external, Sequence) and not isinstance(external, (str, bytes)):
         skill_roots.extend(Path(str(item)).expanduser() for item in external)
     skills: set[str] = set()
@@ -1157,6 +1159,12 @@ def plan_recovery(
         if not isinstance(raw, Mapping):
             continue
         status = str(raw.get("status") or "")
+        # Terminal facts are immutable outcomes, even when their historical
+        # run metadata still carries an error such as "iteration budget
+        # exhausted".  Planning recovery for them makes an otherwise-idle
+        # pulse noisy and can only produce audit no-ops.
+        if status in {"done", "archived"}:
+            continue
         retry = raw.get("retry_metadata") if isinstance(raw.get("retry_metadata"), Mapping) else {}
         attempts = int(retry.get("attempts") or 0)
         failures = int(retry.get("consecutive_failures") or 0)
@@ -1275,6 +1283,25 @@ def _record_recovery_result(
     return {**payload, "event_id": event_id, "idempotent_replay": False}
 
 
+def _latest_recovery_run_id(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[int]:
+    """Return the run identity a freshly planned recovery would observe."""
+    task_row = conn.execute(
+        "SELECT current_run_id FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if task_row is None:
+        return None
+    current_run_id = task_row["current_run_id"]
+    if current_run_id is not None:
+        return int(current_run_id)
+    latest_run = conn.execute(
+        "SELECT id FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return int(latest_run["id"]) if latest_run is not None else None
+
+
 def apply_recovery_plan(
     conn: sqlite3.Connection,
     decisions: Sequence[RecoveryDecision],
@@ -1307,6 +1334,22 @@ def apply_recovery_plan(
                 )
             )
             continue
+        if decision.run_id is not None:
+            latest_run_id = _latest_recovery_run_id(conn, decision.task_id)
+            if str(decision.run_id) != str(latest_run_id):
+                results.append(
+                    _record_recovery_result(
+                        conn,
+                        decision,
+                        outcome="stale_decision",
+                        mutated=False,
+                        detail=(
+                            f"planned_run_id={decision.run_id}; "
+                            f"latest_run_id={latest_run_id}"
+                        ),
+                    )
+                )
+                continue
         try:
             mutated = False
             outcome = "noop"
@@ -1317,13 +1360,59 @@ def apply_recovery_plan(
             elif decision.action == "repair_dependency":
                 match = re.search(r"dependency\s+([^\s]+)\s+is archived", decision.reason)
                 parent_id = match.group(1) if match else ""
-                mutated = bool(parent_id and kb.unlink_tasks(conn, parent_id, decision.task_id))
-                outcome = "dependency_repaired" if mutated else "noop"
-                detail = parent_id or "archived_dependency_not_identified"
+                expected_run_id = (
+                    int(decision.run_id)
+                    if decision.run_id is not None
+                    else None
+                )
+                mutated = bool(
+                    parent_id
+                    and kb.unlink_tasks(
+                        conn,
+                        parent_id,
+                        decision.task_id,
+                        expected_latest_run_id=expected_run_id,
+                    )
+                )
+                if mutated:
+                    outcome = "dependency_repaired"
+                elif expected_run_id is not None and str(
+                    _latest_recovery_run_id(conn, decision.task_id)
+                ) != str(expected_run_id):
+                    outcome = "stale_decision"
+                    detail = (
+                        f"planned_run_id={decision.run_id}; latest_run_id="
+                        f"{_latest_recovery_run_id(conn, decision.task_id)}"
+                    )
+                else:
+                    outcome = "noop"
+                if detail is None:
+                    detail = parent_id or "archived_dependency_not_identified"
             elif decision.action == "retry":
                 if task.status in {"blocked", "scheduled"}:
-                    mutated = kb.unblock_task(conn, decision.task_id)
-                    outcome = "released_to_dispatcher" if mutated else "noop"
+                    expected_run_id = (
+                        int(decision.run_id)
+                        if decision.run_id is not None
+                        else None
+                    )
+                    mutated = kb.unblock_task(
+                        conn,
+                        decision.task_id,
+                        expected_latest_run_id=expected_run_id,
+                    )
+                    if mutated:
+                        outcome = "released_to_dispatcher"
+                    elif expected_run_id is not None:
+                        latest_run_id = _latest_recovery_run_id(
+                            conn, decision.task_id
+                        )
+                        outcome = "stale_decision"
+                        detail = (
+                            f"planned_run_id={decision.run_id}; "
+                            f"latest_run_id={latest_run_id}"
+                        )
+                    else:
+                        outcome = "noop"
                 elif task.status == "running":
                     # release_stale_claims/dispatcher owns termination and the
                     # subsequent claim; never create a parallel retry here.

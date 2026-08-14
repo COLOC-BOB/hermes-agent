@@ -795,6 +795,40 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_nrm.add_argument("--chat-id", required=True)
     p_nrm.add_argument("--thread-id", default=None)
 
+    p_nresolve = sub.add_parser(
+        "notify-resolve",
+        help="Explicitly resolve a quarantined notification delivery",
+    )
+    p_nresolve.add_argument("task_id")
+    p_nresolve.add_argument("--platform", required=True)
+    p_nresolve.add_argument("--chat-id", required=True)
+    p_nresolve.add_argument("--thread-id", default=None)
+    p_nresolve.add_argument("--claim-token", required=True)
+    p_nresolve.add_argument("--event-id", type=int, required=True)
+    p_nresolve.add_argument("--delivery-id", required=True)
+    p_nresolve.add_argument("--subscriber-hash", required=True)
+    p_nresolve.add_argument(
+        "--outcome", required=True, choices=("delivered", "not_delivered")
+    )
+    p_nresolve.add_argument("--reason", required=True)
+    p_nresolve.add_argument("--actor", required=True)
+    p_nresolve.add_argument(
+        "--transport-message-id",
+        default=None,
+        help="Required evidence when --outcome=delivered",
+    )
+    p_nresolve.add_argument(
+        "--artifact-evidence-json",
+        type=Path,
+        default=None,
+        help="JSON artifact outcome required to reconcile a partial delivery",
+    )
+    p_nresolve.add_argument(
+        "--confirm-delivery-id",
+        required=True,
+        help="Must exactly repeat --delivery-id to confirm this mutation",
+    )
+
     # --- log ---
     p_log = sub.add_parser(
         "log",
@@ -1081,6 +1115,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "notify-subscribe":   _cmd_notify_subscribe,
             "notify-list":        _cmd_notify_list,
             "notify-unsubscribe": _cmd_notify_unsubscribe,
+            "notify-resolve":     _cmd_notify_resolve,
             "context":  _cmd_context,
             "specify":  _cmd_specify,
             "decompose":  _cmd_decompose,
@@ -1140,6 +1175,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "heartbeat",
     "notify-subscribe",
     "notify-unsubscribe",
+    "notify-resolve",
     "specify",
     "decompose",
     "gc",
@@ -2797,6 +2833,71 @@ def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
         print("(no such subscription)", file=sys.stderr)
         return 1
     print(f"Unsubscribed from {args.task_id}")
+    return 0
+
+
+def _cmd_notify_resolve(args: argparse.Namespace) -> int:
+    if args.confirm_delivery_id != args.delivery_id:
+        raise ValueError("--confirm-delivery-id must exactly match --delivery-id")
+    if args.outcome == "delivered" and not str(
+        args.transport_message_id or ""
+    ).strip():
+        raise ValueError("--transport-message-id is required for delivered outcome")
+    receipt = None
+    if args.outcome == "delivered":
+        artifact_evidence = {
+            "attempted": 0,
+            "delivered": 0,
+            "failed": 0,
+            "items": [],
+        }
+        evidence_path = getattr(args, "artifact_evidence_json", None)
+        if evidence_path is not None:
+            try:
+                artifact_evidence = json.loads(
+                    Path(evidence_path).read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise ValueError(
+                    "--artifact-evidence-json must be a readable JSON object"
+                ) from exc
+            if not isinstance(artifact_evidence, dict):
+                raise ValueError("--artifact-evidence-json must contain an object")
+        receipt = {
+            "delivery_id": args.delivery_id,
+            "subscriber_hash": args.subscriber_hash,
+            "event_id": args.event_id,
+            "platform": args.platform,
+            "transport_message_id": args.transport_message_id,
+            "status": "operator_confirmed_delivered",
+            "observed_at": int(time.time()),
+            "artifacts": artifact_evidence,
+        }
+    with kb.connect_closing() as conn:
+        ok = kb.resolve_notify_event_delivery(
+            conn,
+            task_id=args.task_id,
+            platform=args.platform,
+            chat_id=args.chat_id,
+            thread_id=args.thread_id,
+            claim_token=args.claim_token,
+            event_id=args.event_id,
+            delivery_id=args.delivery_id,
+            subscriber_hash=args.subscriber_hash,
+            outcome=args.outcome,
+            reason=args.reason,
+            actor=args.actor,
+            receipt=receipt,
+        )
+    if not ok:
+        print(
+            "notification resolution refused (stale or identity mismatch)",
+            file=sys.stderr,
+        )
+        return 1
+    print(
+        f"Resolved {args.delivery_id} as {args.outcome} for {args.task_id}"
+    )
     return 0
 
 

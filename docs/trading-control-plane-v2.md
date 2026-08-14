@@ -84,6 +84,40 @@ is reported for dependency repair. Every decision carries task/run identity,
 attempt, budget, action, and reason. The pulse never starts live/paper trading
 or invents new research.
 
+Terminal tasks are excluded before recovery classification. Historical error
+text on a completed or archived run therefore cannot make an idle pulse plan a
+no-op recovery action.
+
+## Notification receipts and ambiguous delivery
+
+Before transport I/O, the gateway compare-and-swaps the finite lease into a
+non-expiring write-ahead `notification_delivery_inflight` intent. Every
+successful transport send is then followed by a compare-and-swap ACK that
+atomically appends a `notification_delivery_acked` task event. The append-only
+receipt records the subscriber-scoped `delivery_id`, source event and run,
+correlation identity, profile, lane, destination topic, Telegram `message_id`,
+artifact outcomes, and sent timestamp. It survives terminal subscription
+cleanup, so delivery can be audited after the cursor row is removed.
+
+The gateway ACKs only after the text and every declared artifact succeed.
+Failed artifacts retain the event for recovery. A Telegram timeout whose
+remote outcome is ambiguous is recorded as `notification_delivery_unknown`;
+its lease remains non-reclaimable until an operator resolves it, preventing a
+blind resend after expiry or restart. A process crash leaves the preceding
+`notification_delivery_inflight` intent in the same non-reclaimable
+quarantine. Terminal cleanup is a CAS over the cursor, lease fields, and
+absence of newer deliverable events.
+
+Telegram does not offer a transaction that spans remote acceptance and the
+local SQLite ACK. A hard process loss in that narrow post-send/pre-ACK window
+cannot prove mathematical exactly-once delivery, so Hermes chooses an explicit
+quarantine over an automatic replay: the event and its inflight intent remain
+durable, and no ACK is fabricated. Operators must correlate the inflight
+receipt with Telegram before any explicit resolution; they must not clear the
+subscription or lease directly. Normal success,
+transport failure, ambiguous timeout, multi-subscriber divergence, restart,
+and cleanup races are covered by the notifier regression suite.
+
 The initial safety flags are:
 
 ```yaml
@@ -147,6 +181,7 @@ hermes trading-control-plane routing-test
 hermes trading-control-plane state-rebuild
 hermes trading-control-plane pulse
 hermes trading-control-plane e2e-dry-run
+python -m hermes_cli.trading_control_plane_qualification preflight
 ```
 
 `status`, `doctor/check`, `routing-test`, and `migration-verify` are read-only.
@@ -160,14 +195,16 @@ deduplication; outbound messages are marked terminal to prove loop prevention.
 This proves local routing behavior, not live Telegram delivery, and performs no
 network or trading operation.
 
-Outbound delivery is durable at-least-once. Each subscriber is routed from its
-own next unseen event, so divergent cursors and a failed/inactive transport do
-not block or misroute healthy subscribers. A lease is longer than every
-bounded send/upload operation; ACK must succeed before a terminal subscription
-can be removed. A stable `delivery_id` identifies retries. Telegram offers no
-transactional remote idempotency, so a process crash after Telegram accepts a
-message but before local ACK can still produce a retry; the design chooses a
-visible duplicate over silent loss.
+Each subscriber is routed from its own next unseen event, so divergent cursors
+and a failed/inactive transport do not block or misroute healthy subscribers.
+A stable subscriber-scoped `delivery_id` identifies retries and receipts.
+
+The reproducible operational protocol and the 2026-08-14 live evidence are in
+[`trading-control-plane-v2-operational-qualification.md`](trading-control-plane-v2-operational-qualification.md).
+Quarantined `inflight`, `unknown`, or retry-`exhausted` notification deliveries
+must be reconciled only with the explicit, identity-confirmed `hermes kanban
+notify-resolve` procedure in
+[`kanban-notification-delivery-recovery.md`](kanban-notification-delivery-recovery.md).
 
 The installed cron command is equivalent to:
 

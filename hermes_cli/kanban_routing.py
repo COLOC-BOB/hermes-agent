@@ -440,7 +440,10 @@ def sync_task_subscription(
         now = int(time.time())
         if any(
             sub.get("delivery_claim_token")
-            and int(sub.get("delivery_claim_expires") or 0) > now
+            and (
+                sub.get("delivery_claim_expires") is None
+                or int(sub["delivery_claim_expires"]) > now
+            )
             for sub in subscriptions
         ):
             result["action"] = "delivery_in_flight"

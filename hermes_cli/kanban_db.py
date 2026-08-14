@@ -100,7 +100,7 @@ _log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 VALID_STATUSES = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"}
-VALID_INITIAL_STATUSES = {"running", "blocked"}
+VALID_INITIAL_STATUSES = {"running", "blocked", "scheduled"}
 
 # Typed block reasons. Distinguishes the two fundamentally different things a
 # worker (or human) means by "blocked", so each can be routed differently
@@ -2941,6 +2941,7 @@ def create_task(
     provider_override: Optional[str] = None,
     goal_mode: bool = False,
     goal_max_turns: Optional[int] = None,
+    current_step_key: Optional[str] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
     board: Optional[str] = None,
@@ -2985,7 +2986,41 @@ def create_task(
     provider_override = (provider_override or "").strip() or None
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
-    assignee = _validate_board_assignee(conn, assignee, board=board)
+    # Resolve the board policy once and use that immutable view for both
+    # validation and subscription routing.  In particular, an explicit lane
+    # must never be persisted first and interpreted through a different policy
+    # later in this call.
+    policy = _board_routing_policy(conn, board=board)
+    assignee = _canonical_assignee(assignee)
+    if policy is not None:
+        assignee = policy.validate_profile(assignee)
+    if current_step_key is not None:
+        requested_step = str(current_step_key).strip()
+        if not requested_step:
+            raise ValueError("current_step_key must be a non-empty routing lane")
+        if policy is None or not policy.enabled:
+            raise ValueError(
+                "current_step_key requires an enabled board routing policy"
+            )
+        if assignee is None:
+            raise ValueError("current_step_key requires an assignee")
+        decision = policy.resolve_outbound(lane=requested_step)
+        if (
+            decision.fallback_used
+            or not decision.thread_id
+            or not decision.lane
+            or not decision.profile
+        ):
+            raise ValueError(
+                f"current_step_key {requested_step!r} does not resolve to an explicit route"
+            )
+        routed_profile = policy.validate_profile(decision.profile)
+        if routed_profile != assignee:
+            raise ValueError(
+                f"current_step_key {requested_step!r} routes to profile "
+                f"{routed_profile!r}, not assignee {assignee!r}"
+            )
+        current_step_key = str(decision.lane)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -3187,10 +3222,10 @@ def create_task(
                     if existing is not None:
                         return existing["id"]
                 # Determine task status from parent status, unless the caller
-                # parks it directly in blocked for human-ops review or in
-                # triage for a specifier.
-                if initial_status == "blocked":
-                    task_status = "blocked"
+                # parks it directly in blocked for human-ops review, scheduled
+                # for an explicit release, or triage for a specifier.
+                if initial_status in {"blocked", "scheduled"}:
+                    task_status = initial_status
                     if parents:
                         missing = _find_missing_parents(conn, parents)
                         if missing:
@@ -3244,8 +3279,8 @@ def create_task(
                         branch_name, project_id, tenant, idempotency_key,
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
-                        goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, current_step_key
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -3270,6 +3305,7 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        current_step_key,
                     ),
                 )
                 for pid in parents:
@@ -3294,13 +3330,14 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "current_step_key": current_step_key,
+                        "lane": current_step_key,
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
                 # Establish the configured desk inside the SAME transaction
                 # as task/event creation. A rollback cannot leave a task
                 # without its route (or a route without its task).
-                policy = _board_routing_policy(conn, board=board)
                 if policy is not None and policy.chat_id:
                     from hermes_cli.kanban_routing import sync_task_subscription
 
@@ -3583,8 +3620,37 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
     return False
 
 
-def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
+def unlink_tasks(
+    conn: sqlite3.Connection,
+    parent_id: str,
+    child_id: str,
+    *,
+    expected_latest_run_id: Optional[int] = None,
+) -> bool:
+    """Remove one dependency edge, optionally guarded by child run identity.
+
+    Recovery planners pass the run they observed. The comparison and delete
+    share one write transaction so a newly claimed attempt cannot lose a
+    dependency because of a stale decision.
+    """
     with write_txn(conn):
+        if expected_latest_run_id is not None:
+            current = conn.execute(
+                "SELECT current_run_id FROM tasks WHERE id = ?",
+                (child_id,),
+            ).fetchone()
+            if current is None:
+                return False
+            latest_run_id = current["current_run_id"]
+            if latest_run_id is None:
+                latest = conn.execute(
+                    "SELECT id FROM task_runs WHERE task_id = ? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (child_id,),
+                ).fetchone()
+                latest_run_id = latest["id"] if latest is not None else None
+            if str(latest_run_id) != str(int(expected_latest_run_id)):
+                return False
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?",
             (parent_id, child_id),
@@ -4892,6 +4958,7 @@ def complete_task(
     metadata = _merge_completion_prose_artifacts(
         conn, task_id, metadata, summary=summary, result=result,
     )
+    prose_artifact_indices: set[int] = set()
     with write_txn(conn):
         if expected_run_id is None:
             cur = conn.execute(
@@ -4932,6 +4999,15 @@ def complete_task(
             return False
         if isinstance(metadata, dict):
             _persist_scratch_completion_artifacts(conn, task_id, metadata)
+            raw_prose_indices = metadata.pop(
+                _COMPLETION_PROSE_ARTIFACT_INDICES, []
+            )
+            if isinstance(raw_prose_indices, (list, tuple)):
+                for raw_index in raw_prose_indices:
+                    try:
+                        prose_artifact_indices.add(int(raw_index))
+                    except (TypeError, ValueError):
+                        continue
             for stored_path in metadata.pop("_staged_artifacts", []):
                 path = Path(stored_path)
                 _insert_completion_attachment(
@@ -4980,11 +5056,26 @@ def complete_task(
         if isinstance(metadata, dict):
             md_artifacts = metadata.get("artifacts")
             if isinstance(md_artifacts, (list, tuple)):
-                cleaned_artifacts = [
-                    str(p).strip() for p in md_artifacts if isinstance(p, str) and str(p).strip()
-                ]
-                if cleaned_artifacts:
-                    completed_payload["artifacts"] = cleaned_artifacts
+                declared_artifacts: list[str] = []
+                prose_artifacts: list[str] = []
+                for index, path in enumerate(md_artifacts):
+                    cleaned = (
+                        str(path).strip()
+                        if isinstance(path, str) and str(path).strip()
+                        else ""
+                    )
+                    if not cleaned:
+                        continue
+                    target = (
+                        prose_artifacts
+                        if index in prose_artifact_indices
+                        else declared_artifacts
+                    )
+                    target.append(cleaned)
+                if declared_artifacts:
+                    completed_payload["artifacts"] = declared_artifacts
+                if prose_artifacts:
+                    completed_payload["prose_artifacts"] = prose_artifacts
         _append_event(
             conn, task_id, "completed",
             completed_payload,
@@ -5037,6 +5128,9 @@ def complete_task(
 # ---------------------------------------------------------------------------
 
 
+_COMPLETION_PROSE_ARTIFACT_INDICES = "_prose_artifact_indices"
+
+
 def _merge_completion_prose_artifacts(
     conn: sqlite3.Connection,
     task_id: str,
@@ -5051,6 +5145,10 @@ def _merge_completion_prose_artifacts(
     deliverable path in ``summary``/``result``; discover it while scratch still
     exists so cleanup cannot erase the file the user was promised.
     """
+    if isinstance(metadata, dict):
+        cleaned_metadata = dict(metadata)
+        cleaned_metadata.pop(_COMPLETION_PROSE_ARTIFACT_INDICES, None)
+        metadata = cleaned_metadata
     row = conn.execute(
         "SELECT workspace_kind, workspace_path FROM tasks WHERE id = ?",
         (task_id,),
@@ -5076,11 +5174,15 @@ def _merge_completion_prose_artifacts(
     existing = updated.get("artifacts")
     merged = list(existing) if isinstance(existing, (list, tuple)) else []
     seen = {str(path) for path in merged}
+    prose_indices: list[int] = []
     for path in discovered:
         if path not in seen:
+            prose_indices.append(len(merged))
             merged.append(path)
             seen.add(path)
     updated["artifacts"] = merged
+    if prose_indices:
+        updated[_COMPLETION_PROSE_ARTIFACT_INDICES] = prose_indices
     return updated
 
 
@@ -5890,7 +5992,12 @@ def promote_task(
     return True, None
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    expected_latest_run_id: Optional[int] = None,
+) -> bool:
     """Transition ``blocked``/``scheduled`` -> ready or todo.
 
     Defensively closes any stale ``current_run_id`` pointer before flipping
@@ -5906,6 +6013,21 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             "SELECT current_run_id FROM tasks WHERE id = ? AND status IN ('blocked', 'scheduled')",
             (task_id,),
         ).fetchone()
+        if stale is None:
+            return False
+        if expected_latest_run_id is not None:
+            actual_run_id = stale["current_run_id"]
+            if actual_run_id is None:
+                latest = conn.execute(
+                    "SELECT MAX(id) AS id FROM task_runs WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                actual_run_id = latest["id"] if latest is not None else None
+            if (
+                actual_run_id is None
+                or int(actual_run_id) != int(expected_latest_run_id)
+            ):
+                return False
         if stale and stale["current_run_id"]:
             conn.execute(
                 """
@@ -9878,11 +10000,12 @@ def lease_notify_events_for_sub(
 ) -> tuple[Optional[str], int, int, list[Event]]:
     """Lease unseen events without advancing the durable delivery cursor.
 
-    The lease is a recoverable outbox claim. Only one watcher owns it until
-    ``delivery_claim_expires``; a process crash leaves ``last_event_id``
-    untouched, so another watcher can retry after expiry. Successful delivery
-    must call :func:`ack_notify_event_lease`; transient failure calls
-    :func:`release_notify_event_lease`.
+    The initial lease is a recoverable outbox claim. Only one watcher owns it
+    until ``delivery_claim_expires``. Before external I/O the watcher must call
+    :func:`mark_notify_event_lease_inflight`, which makes the claim
+    non-expiring so a crash cannot cause a blind replay. Successful delivery
+    calls :func:`ack_notify_event_lease`; a failure proven not to have reached
+    the transport calls :func:`release_notify_event_lease_inflight`.
     """
     claimed_at = int(time.time()) if now is None else int(now)
     lease_ttl = max(1, int(lease_seconds))
@@ -9897,8 +10020,14 @@ def lease_notify_events_for_sub(
             return None, 0, 0, []
         old_cursor = int(row["last_event_id"])
         active_token = row["delivery_claim_token"]
-        active_expires = int(row["delivery_claim_expires"] or 0)
-        if active_token and active_expires > claimed_at:
+        raw_active_expires = row["delivery_claim_expires"]
+        active_expires = int(raw_active_expires or 0)
+        # A token with NULL expiry is deliberately quarantined by a durable
+        # inflight intent or unknown outcome. It is not an expired claim: only
+        # an ACK or explicit resolution may move it again.
+        if active_token and (
+            raw_active_expires is None or active_expires > claimed_at
+        ):
             return None, old_cursor, old_cursor, []
 
         new_cursor, events = unseen_events_for_sub(
@@ -9942,6 +10071,358 @@ def lease_notify_events_for_sub(
         return claim_token, old_cursor, int(new_cursor), events
 
 
+def _validated_notification_receipt(
+    receipt: Optional[Mapping[str, Any]],
+    *,
+    event_id: int,
+    platform: str,
+) -> Optional[dict[str, Any]]:
+    """Return a bounded JSON receipt whose idempotency identity is coherent."""
+    if receipt is None:
+        return None
+    if not isinstance(receipt, Mapping):
+        raise ValueError("notification receipt must be a mapping")
+    allowed = {
+        "delivery_id", "subscriber_hash", "event_id", "kind", "run_id",
+        "correlation_id", "profile", "lane", "platform",
+        "destination_thread_id", "transport_message_id", "sent_at",
+        "artifacts", "status", "observed_at", "error_kind",
+    }
+    clean = {
+        str(key): value for key, value in receipt.items() if str(key) in allowed
+    }
+    raw_artifacts = clean.get("artifacts")
+    if isinstance(raw_artifacts, Mapping):
+        items = raw_artifacts.get("items")
+        clean_items: list[dict[str, Any]] = []
+        if isinstance(items, (list, tuple)):
+            item_keys = {"index", "kind", "status", "error_kind"}
+            for item in items:
+                if isinstance(item, Mapping):
+                    clean_items.append(
+                        {
+                            str(key): value
+                            for key, value in item.items()
+                            if str(key) in item_keys
+                        }
+                    )
+        clean["artifacts"] = {
+            "attempted": raw_artifacts.get("attempted", 0),
+            "delivered": raw_artifacts.get("delivered", 0),
+            "failed": raw_artifacts.get("failed", 0),
+            "items": clean_items,
+        }
+    delivery_id = str(clean.get("delivery_id") or "").strip()
+    if not delivery_id:
+        raise ValueError("notification receipt requires delivery_id")
+    try:
+        receipt_event_id = int(clean.get("event_id"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("notification receipt requires integer event_id") from exc
+    if receipt_event_id != int(event_id):
+        raise ValueError("notification receipt event_id does not match leased event")
+    receipt_platform = str(clean.get("platform") or "").strip().casefold()
+    if receipt_platform and receipt_platform != str(platform or "").strip().casefold():
+        raise ValueError("notification receipt platform does not match subscription")
+    try:
+        encoded = json.dumps(clean, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("notification receipt must be JSON serializable") from exc
+    if len(encoded.encode("utf-8")) > 64 * 1024:
+        raise ValueError("notification receipt exceeds 64 KiB")
+    return json.loads(encoded)
+
+
+_NOTIFICATION_DELIVERY_STATE_KINDS = (
+    "notification_delivery_inflight",
+    "notification_delivery_failed",
+    "notification_delivery_exhausted",
+    "notification_delivery_released",
+    "notification_delivery_acked",
+    "notification_delivery_unknown",
+)
+
+
+def _notification_delivery_state(
+    conn: sqlite3.Connection,
+    delivery_id: str,
+) -> Optional[tuple[str, str, int, str]]:
+    """Return the latest durable state/source/subscriber for one delivery id."""
+    placeholders = ",".join("?" for _ in _NOTIFICATION_DELIVERY_STATE_KINDS)
+    rows = conn.execute(
+        "SELECT task_id, kind, payload FROM task_events "
+        f"WHERE kind IN ({placeholders}) ORDER BY id DESC",
+        _NOTIFICATION_DELIVERY_STATE_KINDS,
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        prior_id = payload.get("delivery_id")
+        if prior_id is None and isinstance(payload.get("receipt"), Mapping):
+            prior_id = payload["receipt"].get("delivery_id")
+        if str(prior_id or "") != delivery_id:
+            continue
+        return (
+            str(row["task_id"]),
+            str(row["kind"]),
+            int(payload.get("source_event_id") or 0),
+            str(
+                payload.get("subscriber_hash")
+                or (
+                    payload.get("receipt", {}).get("subscriber_hash")
+                    if isinstance(payload.get("receipt"), Mapping)
+                    else ""
+                )
+                or ""
+            ),
+        )
+    return None
+
+
+def _notification_delivery_state_payload(
+    conn: sqlite3.Connection,
+    delivery_id: str,
+    state_kind: str,
+) -> Optional[dict[str, Any]]:
+    """Return the latest matching state payload for artifact reconciliation."""
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE kind = ? ORDER BY id DESC",
+        (state_kind,),
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"]) if row["payload"] else {}
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        prior_id = payload.get("delivery_id")
+        if prior_id is None and isinstance(payload.get("receipt"), Mapping):
+            prior_id = payload["receipt"].get("delivery_id")
+        if str(prior_id or "") == delivery_id:
+            return dict(payload)
+    return None
+
+
+def _artifact_receipt_parts(
+    receipt: Mapping[str, Any], *, label: str,
+) -> tuple[int, int, int, list[Any], set[tuple[int, str]]]:
+    artifacts = receipt.get("artifacts")
+    if not isinstance(artifacts, Mapping):
+        artifacts = {}
+    try:
+        attempted = int(artifacts.get("attempted") or 0)
+        delivered = int(artifacts.get("delivered") or 0)
+        failed = int(artifacts.get("failed") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} artifact counts must be integers") from exc
+    if attempted < 0 or delivered < 0 or failed < 0:
+        raise ValueError(f"{label} artifact counts must be non-negative")
+    raw_items = artifacts.get("items")
+    items = list(raw_items) if isinstance(raw_items, list) else []
+    identities: set[tuple[int, str]] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            index = int(item.get("index"))
+        except (TypeError, ValueError):
+            continue
+        kind = str(item.get("kind") or "").strip()
+        if index >= 0 and kind:
+            identities.add((index, kind))
+    return attempted, delivered, failed, items, identities
+
+
+def _validate_artifact_completion_evidence(
+    expected_receipt: Mapping[str, Any],
+    prior_receipt: Mapping[str, Any],
+    evidence_receipt: Mapping[str, Any],
+) -> None:
+    """Require completion proof for every artifact declared before text send."""
+    (
+        expected_attempted,
+        _expected_delivered,
+        _expected_failed,
+        expected_items,
+        expected_identities,
+    ) = _artifact_receipt_parts(expected_receipt, label="expected")
+    (
+        prior_attempted,
+        prior_delivered,
+        prior_failed,
+        prior_items,
+        prior_identities,
+    ) = _artifact_receipt_parts(prior_receipt, label="prior")
+    prior_partial = (
+        str(prior_receipt.get("error_kind") or "") == "artifact_delivery_failed"
+        or prior_failed > 0
+        or prior_attempted > prior_delivered
+    )
+    if expected_attempted <= 0 and not prior_partial:
+        return
+
+    if expected_attempted > 0:
+        if (
+            len(expected_items) != expected_attempted
+            or len(expected_identities) != expected_attempted
+        ):
+            raise ValueError("expected artifact manifest lacks stable item identities")
+        required_identities = expected_identities
+        required_attempted = expected_attempted
+        if prior_attempted > 0 and (
+            prior_attempted != required_attempted
+            or prior_identities != required_identities
+            or len(prior_items) != prior_attempted
+        ):
+            raise ValueError("prior artifact state does not match expected manifest")
+    else:
+        if (
+            prior_attempted <= 0
+            or len(prior_items) != prior_attempted
+            or len(prior_identities) != prior_attempted
+        ):
+            raise ValueError("partial artifact receipt lacks item identities")
+        required_identities = prior_identities
+        required_attempted = prior_attempted
+
+    (
+        evidence_attempted,
+        evidence_delivered,
+        evidence_failed,
+        evidence_items,
+        evidence_identities,
+    ) = _artifact_receipt_parts(evidence_receipt, label="artifact evidence")
+    every_item_delivered = all(
+        isinstance(item, Mapping)
+        and str(item.get("status") or "").casefold() == "delivered"
+        and not item.get("error_kind")
+        for item in evidence_items
+    )
+    if (
+        evidence_attempted != required_attempted
+        or evidence_delivered != required_attempted
+        or evidence_failed != 0
+        or evidence_identities != required_identities
+        or len(evidence_items) != required_attempted
+        or not every_item_delivered
+    ):
+        raise ValueError(
+            "artifact evidence must prove every expected attempted item delivered"
+        )
+
+
+def _assert_notification_delivery_identity(
+    prior: tuple[str, str, int, str],
+    *,
+    task_id: str,
+    event_id: int,
+    subscriber_hash: str,
+) -> None:
+    if (
+        prior[0] != task_id
+        or prior[2] != int(event_id)
+        or (prior[3] and prior[3] != subscriber_hash)
+    ):
+        raise ValueError(
+            "notification delivery_id was already used for a different delivery"
+        )
+
+
+def mark_notify_event_lease_inflight(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    event_id: int,
+    receipt: Mapping[str, Any],
+) -> bool:
+    """Persist a non-reclaimable delivery intent before external I/O.
+
+    Once this CAS succeeds the lease has a NULL expiry. A process crash before
+    or after the transport call therefore cannot cause another watcher to
+    replay the event. Only an explicit ACK, UNKNOWN, or definite-failure
+    transition may resolve the intent.
+    """
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(event_id), platform=platform,
+    )
+    assert clean_receipt is not None
+    delivery_id = str(clean_receipt["delivery_id"])
+    subscriber_hash = str(clean_receipt.get("subscriber_hash") or "").strip()
+    if not subscriber_hash:
+        raise ValueError("notification inflight receipt requires subscriber_hash")
+    with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(event_id)),
+        ).fetchone()
+        if source is None:
+            return False
+        prior = _notification_delivery_state(conn, delivery_id)
+        if prior is not None:
+            _assert_notification_delivery_identity(
+                prior,
+                task_id=task_id,
+                event_id=int(event_id),
+                subscriber_hash=subscriber_hash,
+            )
+            if prior[1] == "notification_delivery_inflight":
+                row = conn.execute(
+                    "SELECT 1 FROM kanban_notify_subs WHERE task_id = ? "
+                    "AND platform = ? AND chat_id = ? AND thread_id = ? "
+                    "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+                    "AND delivery_claim_expires IS NULL",
+                    (
+                        task_id, platform, chat_id, thread_id or "", claim_token,
+                        int(event_id),
+                    ),
+                ).fetchone()
+                return row is not None
+            if prior[1] in {
+                "notification_delivery_acked",
+                "notification_delivery_exhausted",
+                "notification_delivery_unknown",
+            }:
+                return False
+            # A definite failure resolved an earlier intent without moving the
+            # cursor. A fresh finite lease may start another attempt using the
+            # same stable delivery identity.
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_claim_expires = NULL "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+            "AND delivery_claim_expires IS NOT NULL",
+            (
+                task_id, platform, chat_id, thread_id or "", claim_token,
+                int(event_id),
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "notification_delivery_inflight",
+            {
+                "source_event_id": int(event_id),
+                "source_event_kind": str(source["kind"]),
+                "delivery_id": delivery_id,
+                "subscriber_hash": subscriber_hash,
+                "receipt": clean_receipt,
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return True
+
+
 def ack_notify_event_lease(
     conn: sqlite3.Connection,
     *,
@@ -9951,9 +10432,51 @@ def ack_notify_event_lease(
     thread_id: Optional[str] = None,
     claim_token: str,
     new_cursor: int,
+    receipt: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """ACK a leased delivery exactly once and advance monotonically."""
+    """ACK a leased delivery and persist its redacted receipt atomically."""
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(new_cursor), platform=platform,
+    )
     with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(new_cursor)),
+        ).fetchone()
+        if source is None:
+            return False
+        delivery_id = (
+            str(clean_receipt.get("delivery_id")) if clean_receipt is not None else None
+        )
+        if delivery_id:
+            prior = _notification_delivery_state(conn, delivery_id)
+            if prior is None:
+                # A receipt is durable proof of an external effect. It may
+                # only consume the pre-send intent written for this exact
+                # delivery; accepting a standalone receipt would let callers
+                # fabricate an ACK without crossing the outbox boundary.
+                return False
+            _assert_notification_delivery_identity(
+                prior,
+                task_id=task_id,
+                event_id=int(new_cursor),
+                subscriber_hash=str(clean_receipt.get("subscriber_hash") or ""),
+            )
+            if prior[1] != "notification_delivery_inflight":
+                return False
+            intent_payload = _notification_delivery_state_payload(
+                conn, delivery_id, "notification_delivery_inflight"
+            )
+            intent_receipt = (
+                intent_payload.get("receipt")
+                if isinstance(intent_payload, Mapping)
+                else None
+            )
+            if not isinstance(intent_receipt, Mapping):
+                return False
+            _validate_artifact_completion_evidence(
+                intent_receipt, intent_receipt, clean_receipt
+            )
         cur = conn.execute(
             "UPDATE kanban_notify_subs SET "
             "last_event_id = CASE WHEN last_event_id < ? THEN ? ELSE last_event_id END, "
@@ -9966,7 +10489,455 @@ def ack_notify_event_lease(
                 thread_id or "", claim_token, int(new_cursor),
             ),
         )
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+        audit_kind = (
+            "notification_delivery_acked"
+            if clean_receipt is not None
+            else "notification_cursor_advanced"
+        )
+        _append_event(
+            conn,
+            task_id,
+            audit_kind,
+            {
+                "source_event_id": int(new_cursor),
+                "source_event_kind": str(source["kind"]),
+                "new_cursor": int(new_cursor),
+                "delivery_id": delivery_id,
+                "receipt": clean_receipt,
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return True
+
+
+def mark_notify_event_lease_unknown(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    event_id: int,
+    receipt: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Quarantine a send whose external outcome cannot be determined safely."""
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(event_id), platform=platform,
+    )
+    with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(event_id)),
+        ).fetchone()
+        if source is None:
+            return False
+        delivery_id = (
+            str(clean_receipt.get("delivery_id")) if clean_receipt is not None else None
+        )
+        if delivery_id:
+            prior = _notification_delivery_state(conn, delivery_id)
+            if prior is not None:
+                _assert_notification_delivery_identity(
+                    prior,
+                    task_id=task_id,
+                    event_id=int(event_id),
+                    subscriber_hash=str(clean_receipt.get("subscriber_hash") or ""),
+                )
+                if prior[1] != "notification_delivery_inflight":
+                    return prior[1] == "notification_delivery_unknown"
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_claim_expires = NULL "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND delivery_claim_token = ? AND delivery_claim_cursor = ?",
+            (
+                task_id, platform, chat_id, thread_id or "", claim_token,
+                int(event_id),
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "notification_delivery_unknown",
+            {
+                "source_event_id": int(event_id),
+                "source_event_kind": str(source["kind"]),
+                "delivery_id": delivery_id,
+                "receipt": clean_receipt,
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return True
+
+
+def release_notify_event_lease_inflight(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    event_id: int,
+    receipt: Mapping[str, Any],
+) -> bool:
+    """Resolve a durable intent after a definite transport failure.
+
+    This transition is intentionally separate from ordinary lease release:
+    only the owner of the exact non-expiring intent can make it reclaimable.
+    The failure remains auditable while the notification cursor stays put.
+    """
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(event_id), platform=platform,
+    )
+    assert clean_receipt is not None
+    delivery_id = str(clean_receipt["delivery_id"])
+    subscriber_hash = str(clean_receipt.get("subscriber_hash") or "").strip()
+    if not subscriber_hash:
+        raise ValueError("notification failure receipt requires subscriber_hash")
+    with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(event_id)),
+        ).fetchone()
+        if source is None:
+            return False
+        prior = _notification_delivery_state(conn, delivery_id)
+        if prior is None:
+            return False
+        _assert_notification_delivery_identity(
+            prior,
+            task_id=task_id,
+            event_id=int(event_id),
+            subscriber_hash=subscriber_hash,
+        )
+        if prior[1] == "notification_delivery_failed":
+            return True
+        if prior[1] != "notification_delivery_inflight":
+            return False
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
+            "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+            "AND delivery_claim_expires IS NULL",
+            (
+                task_id, platform, chat_id, thread_id or "", claim_token,
+                int(event_id),
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            "notification_delivery_failed",
+            {
+                "source_event_id": int(event_id),
+                "source_event_kind": str(source["kind"]),
+                "delivery_id": delivery_id,
+                "subscriber_hash": subscriber_hash,
+                "receipt": clean_receipt,
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return True
+
+
+def record_notify_event_lease_failure(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    event_id: int,
+    receipt: Mapping[str, Any],
+    max_failures: int,
+) -> tuple[str, int]:
+    """Durably count a definite failure and release or exhaust its intent.
+
+    Returns ``("released", count)`` below the threshold,
+    ``("exhausted", count)`` at/after it, and ``("stale", count)`` when the
+    caller no longer owns the exact inflight intent. The count is derived from
+    append-only events, so gateway restarts cannot reset the retry budget.
+    """
+    threshold = int(max_failures)
+    if threshold < 1:
+        raise ValueError("max_failures must be at least one")
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(event_id), platform=platform,
+    )
+    assert clean_receipt is not None
+    delivery_id = str(clean_receipt["delivery_id"])
+    subscriber_hash = str(clean_receipt.get("subscriber_hash") or "").strip()
+    if not subscriber_hash:
+        raise ValueError("notification failure receipt requires subscriber_hash")
+    with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(event_id)),
+        ).fetchone()
+        if source is None:
+            return "stale", 0
+        prior = _notification_delivery_state(conn, delivery_id)
+        if prior is None:
+            return "stale", 0
+        _assert_notification_delivery_identity(
+            prior,
+            task_id=task_id,
+            event_id=int(event_id),
+            subscriber_hash=subscriber_hash,
+        )
+        failure_count = 0
+        rows = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "AND kind IN ('notification_delivery_failed', "
+            "'notification_delivery_released') ORDER BY id",
+            (task_id,),
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"]) if row["payload"] else {}
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, Mapping):
+                continue
+            prior_id = payload.get("delivery_id")
+            if prior_id is None and isinstance(payload.get("receipt"), Mapping):
+                prior_id = payload["receipt"].get("delivery_id")
+            if str(prior_id or "") == delivery_id:
+                if row["kind"] == "notification_delivery_released":
+                    failure_count = 0
+                else:
+                    failure_count += 1
+        if prior[1] == "notification_delivery_exhausted":
+            return "exhausted", max(threshold, failure_count)
+        if prior[1] != "notification_delivery_inflight":
+            return "stale", failure_count
+        failure_count += 1
+        event_kind = (
+            "notification_delivery_exhausted"
+            if failure_count >= threshold
+            else "notification_delivery_failed"
+        )
+        if event_kind == "notification_delivery_failed":
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
+                "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
+                "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+                "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+                "AND delivery_claim_expires IS NULL",
+                (
+                    task_id, platform, chat_id, thread_id or "", claim_token,
+                    int(event_id),
+                ),
+            )
+        else:
+            # The inflight lease already has NULL expiry. At exhaustion retain
+            # its token/cursor verbatim so neither another watcher nor routing
+            # reconciliation can replay the external effect automatically.
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET delivery_claim_expires = NULL "
+                "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+                "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+                "AND delivery_claim_expires IS NULL",
+                (
+                    task_id, platform, chat_id, thread_id or "", claim_token,
+                    int(event_id),
+                ),
+            )
+        if cur.rowcount != 1:
+            return "stale", failure_count - 1
+        _append_event(
+            conn,
+            task_id,
+            event_kind,
+            {
+                "source_event_id": int(event_id),
+                "source_event_kind": str(source["kind"]),
+                "delivery_id": delivery_id,
+                "subscriber_hash": subscriber_hash,
+                "failure_count": failure_count,
+                "max_failures": threshold,
+                "receipt": clean_receipt,
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return (
+            "exhausted" if event_kind == "notification_delivery_exhausted" else "released",
+            failure_count,
+        )
+
+
+def resolve_notify_event_delivery(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    event_id: int,
+    delivery_id: str,
+    subscriber_hash: str,
+    outcome: str,
+    reason: str,
+    actor: str,
+    receipt: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Resolve a quarantined notification through an exact operator CAS.
+
+    ``delivered`` advances the cursor and records an ACK backed by non-empty
+    transport evidence. ``not_delivered`` releases the claim without moving
+    the cursor, allowing a fresh bounded retry. Replays and stale/cross-
+    subscriber attempts return ``False`` without mutation.
+    """
+    resolved_outcome = str(outcome or "").strip().casefold()
+    if resolved_outcome not in {"delivered", "not_delivered"}:
+        raise ValueError("outcome must be delivered or not_delivered")
+    clean_reason = str(reason or "").strip()
+    clean_actor = str(actor or "").strip()
+    clean_delivery_id = str(delivery_id or "").strip()
+    clean_subscriber_hash = str(subscriber_hash or "").strip()
+    if not clean_reason or not clean_actor:
+        raise ValueError("operator resolution requires non-empty reason and actor")
+    if not clean_delivery_id or not clean_subscriber_hash:
+        raise ValueError("operator resolution requires delivery_id and subscriber_hash")
+    clean_receipt = _validated_notification_receipt(
+        receipt, event_id=int(event_id), platform=platform,
+    )
+    if resolved_outcome == "delivered":
+        if clean_receipt is None:
+            raise ValueError("delivered resolution requires transport receipt evidence")
+        if str(clean_receipt.get("transport_message_id") or "").strip() == "":
+            raise ValueError("delivered resolution requires transport_message_id")
+        if str(clean_receipt.get("delivery_id") or "") != clean_delivery_id:
+            raise ValueError("resolution receipt delivery_id mismatch")
+        if str(clean_receipt.get("subscriber_hash") or "") != clean_subscriber_hash:
+            raise ValueError("resolution receipt subscriber_hash mismatch")
+    elif clean_receipt is not None:
+        raise ValueError("not_delivered resolution must not include a receipt")
+    with write_txn(conn):
+        source = conn.execute(
+            "SELECT kind, run_id FROM task_events WHERE task_id = ? AND id = ?",
+            (task_id, int(event_id)),
+        ).fetchone()
+        if source is None:
+            return False
+        prior = _notification_delivery_state(conn, clean_delivery_id)
+        if prior is None:
+            return False
+        _assert_notification_delivery_identity(
+            prior,
+            task_id=task_id,
+            event_id=int(event_id),
+            subscriber_hash=clean_subscriber_hash,
+        )
+        if prior[1] not in {
+            "notification_delivery_inflight",
+            "notification_delivery_unknown",
+            "notification_delivery_exhausted",
+        }:
+            return False
+        prior_payload = _notification_delivery_state_payload(
+            conn, clean_delivery_id, prior[1]
+        )
+        if prior_payload is None:
+            return False
+        prior_receipt = prior_payload.get("receipt")
+        if not isinstance(prior_receipt, Mapping):
+            return False
+        intent_payload = _notification_delivery_state_payload(
+            conn, clean_delivery_id, "notification_delivery_inflight"
+        )
+        intent_receipt = (
+            intent_payload.get("receipt")
+            if isinstance(intent_payload, Mapping)
+            else None
+        )
+        if not isinstance(intent_receipt, Mapping):
+            return False
+        if resolved_outcome == "delivered":
+            assert clean_receipt is not None
+            _validate_artifact_completion_evidence(
+                intent_receipt, prior_receipt, clean_receipt
+            )
+        elif (
+            str(prior_receipt.get("error_kind") or "").casefold()
+            in {"artifact_delivery_failed", "local_ack_failed"}
+            or str(prior_receipt.get("transport_message_id") or "").strip()
+        ):
+            raise ValueError(
+                "not_delivered resolution is unsafe after a known text send"
+            )
+        row = conn.execute(
+            "SELECT 1 FROM kanban_notify_subs WHERE task_id = ? AND platform = ? "
+            "AND chat_id = ? AND thread_id = ? AND delivery_claim_token = ? "
+            "AND delivery_claim_cursor = ? AND delivery_claim_expires IS NULL",
+            (
+                task_id, platform, chat_id, thread_id or "", claim_token,
+                int(event_id),
+            ),
+        ).fetchone()
+        if row is None:
+            return False
+        if resolved_outcome == "delivered":
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET "
+                "last_event_id = CASE WHEN last_event_id < ? THEN ? ELSE last_event_id END, "
+                "delivery_claim_token = NULL, delivery_claim_expires = NULL, "
+                "delivery_claim_cursor = NULL WHERE task_id = ? AND platform = ? "
+                "AND chat_id = ? AND thread_id = ? AND delivery_claim_token = ? "
+                "AND delivery_claim_cursor = ? AND delivery_claim_expires IS NULL",
+                (
+                    int(event_id), int(event_id), task_id, platform, chat_id,
+                    thread_id or "", claim_token, int(event_id),
+                ),
+            )
+            resolution_kind = "notification_delivery_acked"
+        else:
+            cur = conn.execute(
+                "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
+                "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
+                "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+                "AND delivery_claim_token = ? AND delivery_claim_cursor = ? "
+                "AND delivery_claim_expires IS NULL",
+                (
+                    task_id, platform, chat_id, thread_id or "", claim_token,
+                    int(event_id),
+                ),
+            )
+            resolution_kind = "notification_delivery_released"
+        if cur.rowcount != 1:
+            return False
+        _append_event(
+            conn,
+            task_id,
+            resolution_kind,
+            {
+                "source_event_id": int(event_id),
+                "source_event_kind": str(source["kind"]),
+                "new_cursor": (
+                    int(event_id) if resolved_outcome == "delivered" else None
+                ),
+                "delivery_id": clean_delivery_id,
+                "subscriber_hash": clean_subscriber_hash,
+                "receipt": clean_receipt,
+                "operator_resolution": {
+                    "outcome": resolved_outcome,
+                    "reason": clean_reason[:1000],
+                    "actor": clean_actor[:200],
+                },
+            },
+            run_id=(int(source["run_id"]) if source["run_id"] is not None else None),
+        )
+        return True
 
 
 def release_notify_event_lease(
@@ -9984,8 +10955,40 @@ def release_notify_event_lease(
             "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
             "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
             "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
-            "AND delivery_claim_token = ?",
+            "AND delivery_claim_token = ? AND delivery_claim_expires IS NOT NULL",
             (task_id, platform, chat_id, thread_id or "", claim_token),
+        )
+        return cur.rowcount == 1
+
+
+def remove_notify_sub_if_delivered(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    expected_cursor: int,
+    kinds: Iterable[str],
+) -> bool:
+    """Delete a terminal subscription only when its ACKed view is unchanged."""
+    kind_list = tuple(dict.fromkeys(str(kind) for kind in kinds if str(kind)))
+    if not kind_list:
+        raise ValueError("kinds must contain at least one notification event kind")
+    placeholders = ",".join("?" for _ in kind_list)
+    with write_txn(conn):
+        cur = conn.execute(
+            "DELETE FROM kanban_notify_subs "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND last_event_id = ? AND delivery_claim_token IS NULL "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
+            f"AND kind IN ({placeholders})"
+            ")",
+            (
+                task_id, platform, chat_id, thread_id or "", int(expected_cursor),
+                task_id, int(expected_cursor), *kind_list,
+            ),
         )
         return cur.rowcount == 1
 
