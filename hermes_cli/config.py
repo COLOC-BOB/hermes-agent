@@ -3046,6 +3046,171 @@ DEFAULT_CONFIG = {
         # worker process (if still running host-locally) is terminated
         # before the reclaim.  0 disables stale detection entirely.
         "dispatch_stale_timeout_seconds": 14400,
+        # Board-scoped, bidirectional routing policies.  Each route is the
+        # single source for both gateway topic -> profile selection and
+        # Kanban profile/lane/event -> topic delivery.  Boards not declared
+        # here retain the standard unrestricted Kanban behavior.
+        "routing": {
+            "boards": {
+                "trading-research": {
+                    # Opt-in only. The migration writes an explicit enabled
+                    # board override after backups and safety validation.
+                    "enabled": False,
+                    "platform": "telegram",
+                    # Set this in config.yaml to let routing establish a desk
+                    # subscription even when a task has no originating chat.
+                    # Existing subscriptions supply their own chat_id.
+                    "chat_id": "",
+                    "allowed_profiles": [
+                        "orchestrator", "researcher", "developer", "tester",
+                        "reviewer", "kronos",
+                    ],
+                    "fallback": {
+                        # Quarantine is deliberately outside QG: unresolved
+                        # detailed work stays deliverable and observable
+                        # without turning the executive desk into a sink.
+                        "thread_id": "1674",
+                        "profile": "reviewer",
+                        "lane": "routing_quarantine",
+                        "reason": "explicit_routing_quarantine",
+                    },
+                    "routes": [
+                        {
+                            "name": "trading-qg-cio",
+                            "lane": "executive",
+                            "lane_aliases": ["qg", "cio", "control_plane"],
+                            "event_types": [
+                                "executive.summary", "cycle.started", "cycle.completed",
+                                "control_plane.status", "lane.changed",
+                                "arbitration.required", "budget.exhausted",
+                                "infrastructure.anomaly", "hypothesis.promoted",
+                                "hypothesis.rejected",
+                            ],
+                            "thread_id": "10",
+                            "profile": "orchestrator",
+                            "profile_default": True,
+                            "executive": True,
+                        },
+                        {
+                            "name": "trading-strategy-research",
+                            "lane": "strategy_research",
+                            "lane_aliases": ["research", "academic_research", "data_driven_discovery"],
+                            "event_types": ["research.completed", "hypothesis.created"],
+                            "thread_id": "11",
+                            "profile": "researcher",
+                            "profile_default": True,
+                        },
+                        {
+                            "name": "trading-mathematical-foundations",
+                            "lane": "mathematical_foundations",
+                            "lane_aliases": ["mathematical", "math", "formalization"],
+                            "event_types": ["mathematical.completed", "formalization.completed"],
+                            "thread_id": "12",
+                            "profile": "researcher",
+                        },
+                        {
+                            "name": "trading-strategy-engineering",
+                            "lane": "strategy_engineering",
+                            "lane_aliases": ["engineering", "developer", "implementation"],
+                            "event_types": ["engineering.completed", "implementation.completed"],
+                            "thread_id": "13",
+                            "profile": "developer",
+                            "profile_default": True,
+                        },
+                        {
+                            "name": "trading-market-regimes",
+                            "lane": "market_regimes",
+                            "lane_aliases": ["regime", "regimes", "market_regime_research"],
+                            "event_types": ["regime.completed", "market_regime.completed"],
+                            "thread_id": "14",
+                            "profile": "researcher",
+                        },
+                        {
+                            "name": "trading-weird-edges",
+                            "lane": "weird_edges",
+                            "lane_aliases": ["anomalies", "anomaly_lab", "microstructure"],
+                            "event_types": ["anomaly.completed", "weird_edge.completed"],
+                            "thread_id": "15",
+                            "profile": "researcher",
+                        },
+                        {
+                            "name": "trading-backtesting-validation",
+                            "lane": "backtesting",
+                            "lane_aliases": ["validation", "backtest", "data_feasibility"],
+                            "event_types": ["backtest.completed", "validation.completed"],
+                            "thread_id": "16",
+                            "profile": "tester",
+                            "profile_default": True,
+                        },
+                        {
+                            "name": "trading-optimization-robustness",
+                            "lane": "robustness",
+                            "lane_aliases": ["optimization", "stress_testing", "sensitivity"],
+                            "event_types": ["robustness.completed", "optimization.completed"],
+                            "thread_id": "17",
+                            "profile": "developer",
+                        },
+                        {
+                            "name": "trading-execution-watch",
+                            "lane": "execution_watch",
+                            "lane_aliases": ["paper_execution", "live_execution", "execution_monitoring"],
+                            "event_types": ["execution.watch", "paper_execution.status"],
+                            "thread_id": "68",
+                            "profile": "tester",
+                        },
+                        {
+                            "name": "trading-forward-testing",
+                            "lane": "forward_testing",
+                            "lane_aliases": ["forward", "forward_test"],
+                            "event_types": ["forward_test.completed", "forward_testing.status"],
+                            "thread_id": "106",
+                            "profile": "tester",
+                        },
+                        {
+                            "name": "trading-kronos-forecasting",
+                            "lane": "kronos_forecasting",
+                            "lane_aliases": ["kronos", "forecasting", "forecast_benchmark"],
+                            "event_types": ["kronos.forecast", "forecast.completed"],
+                            "thread_id": "1490",
+                            "profile": "kronos",
+                            "profile_default": True,
+                        },
+                        {
+                            "name": "trading-independent-review",
+                            "lane": "independent_review",
+                            "lane_aliases": ["review", "reviewer", "verdict"],
+                            "event_types": ["review.completed", "verdict.final"],
+                            "thread_id": "1674",
+                            "profile": "reviewer",
+                            "profile_default": True,
+                        },
+                    ],
+                },
+            },
+        },
+    },
+
+    # Arbor Trading control-plane safety and bounded recovery. Telegram topic
+    # routing remains centralized under kanban.routing.boards above.
+    "trading_control_plane": {
+        # Safe defaults: installation/migration is the only path that turns
+        # the control plane and mutation-bearing recovery on.
+        "control_plane_enabled": False,
+        "research_generation_enabled": False,
+        "live_trading_enabled": False,
+        "paper_trading_enabled": False,
+        "routing_policy": "kanban.routing.boards.trading-research",
+        "recovery": {
+            "stale_after_seconds": 3600,
+            "retry_budget": 2,
+            "max_actions": 20,
+            "apply": False,
+        },
+        "lanes": [
+            "microstructure", "derivatives", "cross_exchange",
+            "statistical_arbitrage", "market_regimes", "kronos_forecasting",
+            "weird_edges", "academic_research", "data_driven_discovery",
+        ],
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.
@@ -5900,6 +6065,63 @@ def validate_config_structure(config: Optional[Dict[str, Any]] = None) -> List["
             return [ConfigIssue("error", "Could not load config.yaml", "Run 'hermes setup' to create a valid config")]
 
     issues: List[ConfigIssue] = []
+
+    # ── Trading control-plane bounds are fail-closed ────────────────────
+    tcp = config.get("trading_control_plane")
+    if tcp is not None and not isinstance(tcp, dict):
+        issues.append(ConfigIssue(
+            "error",
+            "trading_control_plane must be a mapping",
+            "Use the trading_control_plane defaults from the generated config.",
+        ))
+    elif isinstance(tcp, dict):
+        for flag in (
+            "control_plane_enabled",
+            "research_generation_enabled",
+            "live_trading_enabled",
+            "paper_trading_enabled",
+        ):
+            if flag in tcp and not isinstance(tcp[flag], bool):
+                issues.append(ConfigIssue(
+                    "error",
+                    f"trading_control_plane.{flag} must be true or false",
+                    f"Set {flag} to a YAML boolean.",
+                ))
+        recovery = tcp.get("recovery")
+        if recovery is not None and not isinstance(recovery, dict):
+            issues.append(ConfigIssue(
+                "error",
+                "trading_control_plane.recovery must be a mapping",
+                "Configure stale_after_seconds, retry_budget, max_actions, and apply.",
+            ))
+        elif isinstance(recovery, dict):
+            for key in ("stale_after_seconds", "retry_budget", "max_actions"):
+                value = recovery.get(key)
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or value < 0
+                ):
+                    issues.append(ConfigIssue(
+                        "error",
+                        f"trading_control_plane.recovery.{key} must be an integer >= 0",
+                        f"Set {key} to a non-negative integer.",
+                    ))
+            if "apply" in recovery and not isinstance(recovery["apply"], bool):
+                issues.append(ConfigIssue(
+                    "error",
+                    "trading_control_plane.recovery.apply must be true or false",
+                    "Set apply to a YAML boolean.",
+                ))
+        lanes = tcp.get("lanes")
+        if lanes is not None and (
+            not isinstance(lanes, list)
+            or not lanes
+            or any(not isinstance(lane, str) or not lane.strip() for lane in lanes)
+        ):
+            issues.append(ConfigIssue(
+                "error",
+                "trading_control_plane.lanes must be a non-empty list of names",
+                "Declare at least one non-empty lane string.",
+            ))
 
     # ── custom_providers must be a list, not a dict ──────────────────────
     cp = config.get("custom_providers")

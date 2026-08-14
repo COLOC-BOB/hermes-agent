@@ -225,6 +225,38 @@ def _run_runner(probe_dir: Path, *extra: str) -> subprocess.CompletedProcess:
     )
 
 
+def test_narrow_console_encoding_cannot_drop_completed_results(tmp_path: Path) -> None:
+    """CP1252 progress glyphs degrade visibly instead of crashing callbacks."""
+    probe_dir = _make_probe_dir(tmp_path)
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "cp1252:strict"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(runner),
+            "--paths",
+            str(probe_dir),
+            "-j",
+            "1",
+            "--file-timeout",
+            "30",
+            "-q",
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="cp1252",
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout
+    assert "2 tests passed" in proc.stdout
+    assert "UnicodeEncodeError" not in proc.stdout
+
+
 def test_bare_q_flag_passes_through(tmp_path: Path) -> None:
     """A bare ``-q`` (no ``--``) runs clean instead of erroring out."""
     probe_dir = _make_probe_dir(tmp_path)
@@ -247,7 +279,11 @@ def test_bare_value_flag_keeps_its_value(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stdout
     # Exactly one test selected: the per-file summary shows "1✓" (1 passed).
     # test_beta is deselected by the -k filter.
-    assert "1✓" in proc.stdout or "1 passed" in proc.stdout, proc.stdout
+    assert (
+        "1✓" in proc.stdout
+        or r"1\u2713" in proc.stdout
+        or "1 passed" in proc.stdout
+    ), proc.stdout
     assert "2✓" not in proc.stdout, (
         f"both tests ran — -k filter did not apply:\n{proc.stdout}"
     )

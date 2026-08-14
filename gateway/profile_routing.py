@@ -58,6 +58,10 @@ class ProfileRoute:
     chat_id: Optional[str] = None
     thread_id: Optional[str] = None
     enabled: bool = True
+    # Optional board-workflow lane carried by generated Kanban routes. It does
+    # not affect gateway matching; add_notify_sub persists it from the topic
+    # using the board policy's reverse lookup.
+    lane: Optional[str] = None
 
     @property
     def specificity(self) -> int:
@@ -143,6 +147,7 @@ def parse_profile_routes(raw: Optional[List[Dict[str, Any]]]) -> List[ProfileRou
                 chat_id=entry.get("chat_id"),
                 thread_id=entry.get("thread_id"),
                 enabled=entry.get("enabled", True),
+                lane=entry.get("lane"),
             )
         )
     # Sort: most specific first so the first match wins.

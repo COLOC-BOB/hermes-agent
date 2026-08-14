@@ -110,6 +110,27 @@ def test_kanban_notifier_claim_prevents_second_watcher_send(tmp_path, monkeypatc
     assert adapter2.sent == []
 
 
+def test_terminal_subscription_is_retained_when_lease_ack_loses_ownership(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "lost-ack.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    kb.init_db()
+    tid = _create_completed_subscription()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    monkeypatch.setattr(runner, "_kanban_advance", lambda *_args, **_kwargs: False)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    assert len(adapter.sent) == 1
+    conn = kb.connect()
+    try:
+        assert len(kb.list_notify_subs(conn, task_id=tid)) == 1
+    finally:
+        conn.close()
+
+
 def test_kanban_notifier_replays_telegram_dm_topic_delivery_metadata(tmp_path, monkeypatch):
     db_path = tmp_path / "dm-topic-metadata.db"
     monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
@@ -641,7 +662,7 @@ def _unseen_terminal_events_for(tid, chat_id):
 def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch):
     """One bad subscription must not block delivery for all others.
 
-    Regression for #59269: when claim_unseen_events_for_sub raises for one
+    Regression for #59269: when lease_notify_events_for_sub raises for one
     subscription, the entire notifier tick used to abort — silently blocking
     delivery for every other subscription.
     """
@@ -668,14 +689,14 @@ def test_kanban_notifier_isolates_per_subscription_failure(tmp_path, monkeypatch
     finally:
         conn.close()
 
-    original_claim = kb.claim_unseen_events_for_sub
+    original_claim = kb.lease_notify_events_for_sub
 
     def selective_claim(conn, task_id, **kwargs):
         if task_id == tid_bad:
             raise RuntimeError("simulated DB corruption for bad task")
         return original_claim(conn, task_id=task_id, **kwargs)
 
-    monkeypatch.setattr(kb, "claim_unseen_events_for_sub", selective_claim)
+    monkeypatch.setattr(kb, "lease_notify_events_for_sub", selective_claim)
 
     # Force the failing subscription to be iterated FIRST regardless of the
     # unordered SELECT's scan order.

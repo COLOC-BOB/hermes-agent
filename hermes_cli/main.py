@@ -4568,6 +4568,13 @@ def cmd_trading_loop(args):
     return trading_loop_command(args)
 
 
+def cmd_trading_control_plane(args):
+    """Operate Arbor Trading Control Plane v2."""
+    from hermes_cli.trading_control_plane_ops import trading_control_plane_command
+
+    return trading_control_plane_command(args)
+
+
 def cmd_project(args):
     """Manage projects (named, multi-folder workspaces)."""
     from hermes_cli.projects_cmd import projects_command
@@ -15166,6 +15173,7 @@ _BUILTIN_SUBCOMMANDS = frozenset(
         "send", "sessions", "setup",
         "skin", "skills", "slack", "status", "tools", "uninstall", "update",
         "version", "webhook", "whatsapp", "whatsapp-cloud", "chat", "secrets", "security",
+        "trading-control-plane",
         # Help-ish invocations — plugin commands not being listed in
         # top-level --help is an acceptable trade-off for skipping an
         # expensive eager import of every bundled plugin module.
@@ -15981,6 +15989,14 @@ def main():
 
     trading_loop_parser = _build_trading_loop_parser(subparsers)
     trading_loop_parser.set_defaults(func=cmd_trading_loop)
+
+    # =========================================================================
+    # trading-control-plane command — Arbor v2 operations and migration
+    # =========================================================================
+    from hermes_cli.trading_control_plane_ops import build_parser as _build_trading_control_plane_parser
+
+    trading_control_plane_parser = _build_trading_control_plane_parser(subparsers)
+    trading_control_plane_parser.set_defaults(func=cmd_trading_control_plane)
 
     # =========================================================================
     # project command — named, multi-folder workspaces

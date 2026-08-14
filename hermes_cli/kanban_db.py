@@ -1307,6 +1307,9 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     delivery_metadata TEXT,
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
+    delivery_claim_token TEXT,
+    delivery_claim_expires INTEGER,
+    delivery_claim_cursor INTEGER,
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
@@ -2424,6 +2427,35 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_idempotency ON tasks(idempotency_key)"
     )
+    # Enforce active-task idempotency transactionally. Legacy boards may
+    # contain duplicates from the old check-then-insert race; preserve the
+    # newest active row (the same row historical lookups returned) and clear
+    # only the duplicate keys before installing the partial unique index.
+    current_task_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if {"status", "created_at"}.issubset(current_task_cols):
+        duplicate_keys = conn.execute(
+            "SELECT idempotency_key FROM tasks WHERE idempotency_key IS NOT NULL "
+            "AND status != 'archived' GROUP BY idempotency_key HAVING COUNT(*) > 1"
+        ).fetchall()
+        for duplicate in duplicate_keys:
+            key = duplicate["idempotency_key"]
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
+                "ORDER BY created_at DESC, id DESC",
+                (key,),
+            ).fetchall()
+            for stale in rows[1:]:
+                conn.execute(
+                    "UPDATE tasks SET idempotency_key = NULL WHERE id = ?",
+                    (stale["id"],),
+                )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_active_idempotency "
+            "ON tasks(idempotency_key) WHERE idempotency_key IS NOT NULL "
+            "AND status != 'archived'"
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
     )
@@ -2460,6 +2492,18 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         if "delivery_metadata" not in notify_cols:
             _add_column_if_missing(
                 conn, "kanban_notify_subs", "delivery_metadata", "delivery_metadata TEXT"
+            )
+        if "delivery_claim_token" not in notify_cols:
+            _add_column_if_missing(
+                conn, "kanban_notify_subs", "delivery_claim_token", "delivery_claim_token TEXT"
+            )
+        if "delivery_claim_expires" not in notify_cols:
+            _add_column_if_missing(
+                conn, "kanban_notify_subs", "delivery_claim_expires", "delivery_claim_expires INTEGER"
+            )
+        if "delivery_claim_cursor" not in notify_cols:
+            _add_column_if_missing(
+                conn, "kanban_notify_subs", "delivery_claim_cursor", "delivery_claim_cursor INTEGER"
             )
 
     # One-shot backfill: any task that is 'running' before runs existed
@@ -2585,7 +2629,8 @@ _REBUILD_SPECS = {
         " task_id TEXT NOT NULL, platform TEXT NOT NULL, chat_id TEXT NOT NULL,"
         " chat_type TEXT, thread_id TEXT NOT NULL DEFAULT '', user_id TEXT,"
         " notifier_profile TEXT, delivery_metadata TEXT, created_at INTEGER NOT NULL,"
-        " last_event_id INTEGER NOT NULL DEFAULT 0,"
+        " last_event_id INTEGER NOT NULL DEFAULT 0, delivery_claim_token TEXT,"
+        " delivery_claim_expires INTEGER, delivery_claim_cursor INTEGER,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),
@@ -2817,6 +2862,63 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _routing_board_for_connection(
+    conn: sqlite3.Connection,
+    board: Optional[str] = None,
+) -> str:
+    """Resolve a board slug without adding board columns to every table."""
+    requested = _normalize_board_slug(board) if board else None
+    connected: Optional[str] = None
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        db_path = str(row[2] if row is not None else "").strip()
+        if db_path:
+            path = Path(db_path).resolve(strict=False)
+            if path.name == "kanban.db" and path.parent.parent.name == "boards":
+                connected = _normalize_board_slug(path.parent.name) or DEFAULT_BOARD
+    except Exception:
+        pass
+    if requested and connected and requested != connected:
+        raise ValueError(
+            f"board argument {requested!r} does not match connected board {connected!r}"
+        )
+    if connected:
+        return connected
+    if requested:
+        return requested or DEFAULT_BOARD
+    return get_current_board()
+
+
+def _validate_board_assignee(
+    conn: sqlite3.Connection,
+    assignee: Optional[str],
+    *,
+    board: Optional[str] = None,
+) -> Optional[str]:
+    """Apply a configured board allowlist at every native mutation gate."""
+    normalized = _canonical_assignee(assignee)
+    policy = _board_routing_policy(conn, board=board)
+    if policy is None:
+        return normalized
+    return policy.validate_profile(normalized)
+
+
+def _board_routing_policy(
+    conn: sqlite3.Connection,
+    *,
+    board: Optional[str] = None,
+):
+    """Return the configured policy for this connection, if any."""
+    board_slug = _routing_board_for_connection(conn, board)
+    from hermes_cli.config import load_config
+    from hermes_cli.kanban_routing import configured_board_names, load_board_policy
+
+    config = load_config()
+    if board_slug not in configured_board_names(config):
+        return None
+    return load_board_policy(config, board_slug)
+
+
 def create_task(
     conn: sqlite3.Connection,
     *,
@@ -2883,7 +2985,7 @@ def create_task(
     provider_override = (provider_override or "").strip() or None
     if provider_override and not model_override:
         raise ValueError("provider_override requires a model_override")
-    assignee = _canonical_assignee(assignee)
+    assignee = _validate_board_assignee(conn, assignee, board=board)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
@@ -3036,11 +3138,9 @@ def create_task(
             )
         skills_list = cleaned
 
-    # Idempotency check — return the existing task instead of creating a
-    # duplicate. Done BEFORE entering write_txn to keep the fast path fast
-    # and to avoid holding a write lock during the lookup. Race is
-    # acceptable: two concurrent creators with the same key might both
-    # insert, at which point both rows exist but the next lookup stabilises.
+    # Idempotency fast path. The authoritative check is repeated under the
+    # write transaction below and backed by the partial unique index, so two
+    # concurrent creators cannot both persist an active task with this key.
     if idempotency_key:
         row = conn.execute(
             "SELECT id FROM tasks WHERE idempotency_key = ? "
@@ -3078,6 +3178,14 @@ def create_task(
         task_id = _new_task_id()
         try:
             with write_txn(conn):
+                if idempotency_key:
+                    existing = conn.execute(
+                        "SELECT id FROM tasks WHERE idempotency_key = ? "
+                        "AND status != 'archived' ORDER BY created_at DESC, id DESC LIMIT 1",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if existing is not None:
+                        return existing["id"]
                 # Determine task status from parent status, unless the caller
                 # parks it directly in blocked for human-ops review or in
                 # triage for a specifier.
@@ -3189,8 +3297,24 @@ def create_task(
                     },
                 )
                 _inherit_notify_subs(conn, task_id, parents, created_at=now)
+                # Establish the configured desk inside the SAME transaction
+                # as task/event creation. A rollback cannot leave a task
+                # without its route (or a route without its task).
+                policy = _board_routing_policy(conn, board=board)
+                if policy is not None and policy.chat_id:
+                    from hermes_cli.kanban_routing import sync_task_subscription
+
+                    sync_task_subscription(conn, get_task(conn, task_id), policy)
             return task_id
         except sqlite3.IntegrityError:
+            if idempotency_key:
+                row = conn.execute(
+                    "SELECT id FROM tasks WHERE idempotency_key = ? "
+                    "AND status != 'archived' ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (idempotency_key,),
+                ).fetchone()
+                if row is not None:
+                    return row["id"]
             if attempt == 1:
                 raise
             # Retry with a fresh id.
@@ -3329,7 +3453,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
     Refuses to reassign a task that's currently running (claim_lock set).
     Reassign after the current run completes if needed.
     """
-    profile = _canonical_assignee(profile)
+    profile = _validate_board_assignee(conn, profile)
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
@@ -4088,6 +4212,12 @@ def claim_task(
     Returns the claimed ``Task`` on success, ``None`` if the task was
     already claimed (or is not in ``ready`` status).
     """
+    candidate = conn.execute(
+        "SELECT assignee FROM tasks WHERE id = ? AND status = 'ready'",
+        (task_id,),
+    ).fetchone()
+    if candidate is not None:
+        _validate_board_assignee(conn, candidate["assignee"])
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -4217,6 +4347,12 @@ def claim_review_task(
     Creates a new run entry so the review agent's lifecycle is tracked
     independently from the original worker run.
     """
+    candidate = conn.execute(
+        "SELECT assignee FROM tasks WHERE id = ? AND status = 'review'",
+        (task_id,),
+    ).fetchone()
+    if candidate is not None:
+        _validate_board_assignee(conn, candidate["assignee"])
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -5847,7 +5983,7 @@ def specify_triage_task(
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
-    assignee = _canonical_assignee(assignee)
+    assignee = _validate_board_assignee(conn, assignee)
     with write_txn(conn):
         existing = conn.execute(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
@@ -5949,7 +6085,7 @@ def decompose_triage_task(
     if not children:
         return None
     if root_assignee is not None:
-        root_assignee = _canonical_assignee(root_assignee)
+        root_assignee = _validate_board_assignee(conn, root_assignee)
 
     # Pre-validate the children list shape outside the txn. Cheap checks
     # that don't need DB access. Bad input aborts before we touch the DB.
@@ -6028,7 +6164,7 @@ def decompose_triage_task(
             new_id = _new_task_id()
             title = child["title"].strip()
             body = child.get("body")
-            assignee = _canonical_assignee(child.get("assignee"))
+            assignee = _validate_board_assignee(conn, child.get("assignee"))
             # Per-child override wins; otherwise inherit the root's
             # workspace. A child that sets workspace_kind without a path
             # falls back to the root path only when kinds match (so a
@@ -6769,6 +6905,20 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
         return ("unknown", None)
     raw, _ = entry
     try:
+        # ``waitstatus_to_exitcode`` is available on Windows even though the
+        # POSIX WIF*/WEXIT* helpers are not.  Using it first keeps persisted
+        # raw wait statuses and their recovery classification portable.
+        exit_code = os.waitstatus_to_exitcode(raw)
+        if exit_code < 0:
+            return ("signaled", -exit_code)
+        if exit_code == 0:
+            return ("clean_exit", 0)
+        if exit_code == KANBAN_RATE_LIMIT_EXIT_CODE:
+            return ("rate_limited", exit_code)
+        return ("nonzero_exit", exit_code)
+    except (AttributeError, ValueError):
+        pass
+    try:
         if os.WIFEXITED(raw):
             code = os.WEXITSTATUS(raw)
             if code == 0:
@@ -6794,7 +6944,7 @@ def reap_worker_zombies() -> "list[int]":
         try:
             while True:
                 try:
-                    pid, status = os.waitpid(-1, os.WNOHANG)
+                    pid, status = os.waitpid(-1, getattr(os, "WNOHANG", 1))
                 except ChildProcessError:
                     break
                 if pid == 0:
@@ -8259,6 +8409,10 @@ def _dispatch_once_locked(
     # rest of the loop can use ``if default_assignee:`` as a single check.
     # We also resolve profile_exists once here for the same reason.
     _default_assignee = (default_assignee or "").strip() or None
+    if _default_assignee:
+        _default_assignee = _validate_board_assignee(
+            conn, _default_assignee, board=board,
+        )
     _default_assignee_resolved = False
     if _default_assignee:
         try:
@@ -9514,6 +9668,27 @@ def add_notify_sub(
                 (metadata_json, task_id, platform, chat_id, thread_id or ""),
             )
 
+        # Route inside the SAME transaction as the origin subscription.
+        # Carrying its caught-up cursor means events appended before this
+        # subscribe are not replayed, while any later event remains unseen.
+        policy = _board_routing_policy(conn)
+        task = get_task(conn, task_id)
+        if policy is not None and task is not None:
+            from hermes_cli.kanban_routing import sync_task_subscription
+
+            inbound = policy.resolve_inbound(thread_id, profile=task.assignee)
+            if not inbound.fallback_used and inbound.lane:
+                # First canonical inbound lane wins. Re-subscribing or moving
+                # the delivery destination later must not oscillate the task's
+                # workflow projection between Telegram topics.
+                conn.execute(
+                    "UPDATE tasks SET current_step_key = ? WHERE id = ? "
+                    "AND (current_step_key IS NULL OR current_step_key = '')",
+                    (inbound.lane, task_id),
+                )
+                task = get_task(conn, task_id)
+            sync_task_subscription(conn, task, policy)
+
 
 def list_notify_subs(
     conn: sqlite3.Connection, task_id: Optional[str] = None,
@@ -9688,6 +9863,131 @@ def claim_unseen_events_for_sub(
             (int(new_cursor), task_id, platform, chat_id, thread_id or "", int(old_cursor)),
         )
         return old_cursor, new_cursor, events
+
+
+def lease_notify_events_for_sub(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    kinds: Optional[Iterable[str]] = None,
+    lease_seconds: int = 60,
+    now: Optional[int] = None,
+) -> tuple[Optional[str], int, int, list[Event]]:
+    """Lease unseen events without advancing the durable delivery cursor.
+
+    The lease is a recoverable outbox claim. Only one watcher owns it until
+    ``delivery_claim_expires``; a process crash leaves ``last_event_id``
+    untouched, so another watcher can retry after expiry. Successful delivery
+    must call :func:`ack_notify_event_lease`; transient failure calls
+    :func:`release_notify_event_lease`.
+    """
+    claimed_at = int(time.time()) if now is None else int(now)
+    lease_ttl = max(1, int(lease_seconds))
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT last_event_id, delivery_claim_token, delivery_claim_expires "
+            "FROM kanban_notify_subs WHERE task_id = ? AND platform = ? "
+            "AND chat_id = ? AND thread_id = ?",
+            (task_id, platform, chat_id, thread_id or ""),
+        ).fetchone()
+        if row is None:
+            return None, 0, 0, []
+        old_cursor = int(row["last_event_id"])
+        active_token = row["delivery_claim_token"]
+        active_expires = int(row["delivery_claim_expires"] or 0)
+        if active_token and active_expires > claimed_at:
+            return None, old_cursor, old_cursor, []
+
+        new_cursor, events = unseen_events_for_sub(
+            conn,
+            task_id=task_id,
+            platform=platform,
+            chat_id=chat_id,
+            thread_id=thread_id,
+            kinds=kinds,
+        )
+        if not events:
+            if active_token:
+                conn.execute(
+                    "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
+                    "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
+                    "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                    (task_id, platform, chat_id, thread_id or ""),
+                )
+            return None, old_cursor, old_cursor, []
+
+        # Keep the durable delivery unit to one event. If a later event in a
+        # batch failed after an earlier send succeeded, releasing the whole
+        # batch would send that earlier event twice. Per-event leases let the
+        # watcher ACK each external side effect independently.
+        events = events[:1]
+        new_cursor = int(events[0].id)
+
+        claim_token = secrets.token_urlsafe(24)
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_claim_token = ?, "
+            "delivery_claim_expires = ?, delivery_claim_cursor = ? "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND last_event_id = ?",
+            (
+                claim_token, claimed_at + lease_ttl, int(new_cursor),
+                task_id, platform, chat_id, thread_id or "", old_cursor,
+            ),
+        )
+        if cur.rowcount != 1:
+            return None, old_cursor, old_cursor, []
+        return claim_token, old_cursor, int(new_cursor), events
+
+
+def ack_notify_event_lease(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+    new_cursor: int,
+) -> bool:
+    """ACK a leased delivery exactly once and advance monotonically."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET "
+            "last_event_id = CASE WHEN last_event_id < ? THEN ? ELSE last_event_id END, "
+            "delivery_claim_token = NULL, delivery_claim_expires = NULL, "
+            "delivery_claim_cursor = NULL "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND delivery_claim_token = ? AND delivery_claim_cursor = ?",
+            (
+                int(new_cursor), int(new_cursor), task_id, platform, chat_id,
+                thread_id or "", claim_token, int(new_cursor),
+            ),
+        )
+        return cur.rowcount == 1
+
+
+def release_notify_event_lease(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    platform: str,
+    chat_id: str,
+    thread_id: Optional[str] = None,
+    claim_token: str,
+) -> bool:
+    """Release a lease after failed delivery without moving the cursor."""
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE kanban_notify_subs SET delivery_claim_token = NULL, "
+            "delivery_claim_expires = NULL, delivery_claim_cursor = NULL "
+            "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ? "
+            "AND delivery_claim_token = ?",
+            (task_id, platform, chat_id, thread_id or "", claim_token),
+        )
+        return cur.rowcount == 1
 
 
 def advance_notify_cursor(

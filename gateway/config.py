@@ -1356,8 +1356,40 @@ def load_gateway_config() -> GatewayConfig:
             _pr = yaml_cfg.get("profile_routes")
             if _pr is None and isinstance(gateway_section, dict):
                 _pr = gateway_section.get("profile_routes")
-            if isinstance(_pr, list):
-                gw_data["profile_routes"] = _pr
+            profile_route_data = list(_pr) if isinstance(_pr, list) else []
+            # Board routing policies generate inbound profile routes from the
+            # same desk table used for outbound Kanban notifications.  Only
+            # policies with an explicit chat_id are installed here: a bare
+            # Telegram thread id must never become a cross-chat global route.
+            from hermes_cli.kanban_routing import (
+                configured_board_names,
+                load_board_policy,
+            )
+
+            route_keys = {
+                (
+                    str(item.get("platform") or ""),
+                    str(item.get("chat_id") or ""),
+                    str(item.get("thread_id") or ""),
+                )
+                for item in profile_route_data
+                if isinstance(item, dict)
+            }
+            for board_name in configured_board_names(yaml_cfg):
+                board_policy = load_board_policy(yaml_cfg, board_name)
+                if not board_policy.chat_id:
+                    continue
+                for generated in board_policy.inbound_routes():
+                    key = (
+                        str(generated.get("platform") or ""),
+                        str(generated.get("chat_id") or ""),
+                        str(generated.get("thread_id") or ""),
+                    )
+                    if key not in route_keys:
+                        profile_route_data.append(generated)
+                        route_keys.add(key)
+            if profile_route_data:
+                gw_data["profile_routes"] = profile_route_data
 
             if isinstance(gateway_section, dict):
                 if "multiplex_profiles" in gateway_section and "multiplex_profiles" not in gw_data:
@@ -1732,6 +1764,13 @@ def load_gateway_config() -> GatewayConfig:
             # #41112 / #3823.
 
     except Exception as e:
+        # An explicitly enabled routing policy is an authorization and
+        # delivery boundary. Invalid policy must stop gateway startup instead
+        # of silently falling back to a gateway with those routes absent.
+        from hermes_cli.kanban_routing import BoardRoutingPolicyError
+
+        if isinstance(e, BoardRoutingPolicyError):
+            raise
         logger.warning(
             "Failed to process config.yaml — falling back to .env / gateway.json values. "
             "Check %s for syntax errors. Error: %s",

@@ -100,6 +100,26 @@ _DEFAULT_FILE_RETRIES = 1
 _DURATIONS_FILE = "test_durations.json"
 
 
+def _configure_console_streams() -> None:
+    """Keep progress reporting non-fatal on narrow Windows code pages.
+
+    CP1252 cannot encode the runner's progress glyphs.  A callback-thread
+    ``print`` used to raise ``UnicodeEncodeError`` after a test completed,
+    losing the file result from the aggregate.  Preserve the stream encoding
+    selected by the console while making only unrepresentable characters use
+    Python's explicit backslash form.  Test failures and exit codes are left
+    untouched.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                # Capturing libraries may expose a closed or fixed wrapper.
+                pass
+
+
 def _approximately_count_tests(
     files: List[Path], repo_root: Path
 ) -> dict[Path, int]:
@@ -168,6 +188,18 @@ def _discover_files(roots: List[Path]) -> List[Path]:
             seen.add(real)
             out.append(path)
     return sorted(out)
+
+
+def _split_path_list(raw: str) -> List[str]:
+    """Split runner path lists without splitting a Windows drive prefix."""
+    value = str(raw or "")
+    if not value:
+        return []
+    if os.name == "nt" and len(value) >= 3 and value[1] == ":" and value[2] in "\\/":
+        # Windows multi-path callers use the native ';' separator.  A lone
+        # absolute C:\\... argument must stay intact.
+        return [item for item in value.split(os.pathsep) if item.strip()]
+    return [item for item in value.split(":") if item.strip()]
 
 
 def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
@@ -649,6 +681,7 @@ def _slice_files(
 
 
 def main() -> int:
+    _configure_console_streams()
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -859,7 +892,7 @@ def main() -> int:
 
     # --files: explicit file list from the CI generate job — skip discovery.
     if args.files:
-        files = [repo_root / f for f in args.files.split(":") if f.strip()]
+        files = [repo_root / f for f in _split_path_list(args.files)]
         roots = []
     else:
         # Resolve discovery roots: positional path args override --paths if any
@@ -867,7 +900,7 @@ def main() -> int:
         if args.paths_positional:
             roots = [repo_root / p for p in args.paths_positional]
         else:
-            roots = [repo_root / p for p in args.paths.split(":") if p]
+            roots = [repo_root / p for p in _split_path_list(args.paths)]
 
         if args.include_integration:
             # Caller takes responsibility — typically used via explicit -k filter.

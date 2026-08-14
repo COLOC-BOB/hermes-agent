@@ -158,6 +158,10 @@ class GatewayKanbanWatchersMixin:
         from gateway.config import Platform as _Platform
         try:
             from hermes_cli import kanban_db as _kb
+            from hermes_cli.kanban_routing import (
+                load_board_policy as _load_board_policy,
+                sync_task_subscription as _sync_task_subscription,
+            )
         except Exception:
             logger.warning("kanban notifier: kanban_db not importable; notifier disabled")
             return
@@ -165,6 +169,8 @@ class GatewayKanbanWatchersMixin:
         # "status" covers dashboard drag-drop and `_set_status_direct()`
         # writes — surface those transitions to subscribers too.
         TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected")
+        DELIVERY_LEASE_SECONDS = 120
+        DELIVERY_SEND_TIMEOUT_SECONDS = 45
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -293,6 +299,66 @@ class GatewayKanbanWatchersMixin:
                             # tolerates that race, but we still skip the
                             # redundant call to avoid the wasted work.
                             subs = _kb.list_notify_subs(conn)
+                            # Trading and any future configured board use a
+                            # durable specialist subscription rather than the
+                            # task creator's origin/QG thread.  Re-run on each
+                            # tick: sync_task_subscription is idempotent, and
+                            # this also repairs legacy rows without a separate
+                            # migration process.
+                            board_policy = _load_board_policy(cfg, slug)
+                            if board_policy.enabled and board_policy.routes:
+                                for route_sub in subs:
+                                    _route_task_id = str(route_sub["task_id"])
+                                    _route_platform = str(
+                                        route_sub.get("platform") or ""
+                                    ).casefold()
+                                    if (
+                                        _route_platform != board_policy.platform
+                                        or _route_platform not in active_platforms
+                                    ):
+                                        continue
+                                    route_task = _kb.get_task(conn, _route_task_id)
+                                    if route_task is None:
+                                        continue
+                                    try:
+                                        _event_type = None
+                                        _next_cursor, _next_events = _kb.unseen_events_for_sub(
+                                            conn,
+                                            task_id=_route_task_id,
+                                            platform=route_sub["platform"],
+                                            chat_id=route_sub["chat_id"],
+                                            thread_id=route_sub.get("thread_id") or "",
+                                            kinds=TERMINAL_KINDS,
+                                        )
+                                        if _next_events:
+                                            _next_event = _next_events[0]
+                                            if isinstance(_next_event.payload, dict) and _next_event.payload.get("event_type"):
+                                                _event_type = str(_next_event.payload["event_type"])
+                                        _sync_task_subscription(
+                                            conn,
+                                            {
+                                                "id": route_task.id,
+                                                "assignee": route_task.assignee,
+                                                "current_step_key": route_task.current_step_key,
+                                                "current_run_id": route_task.current_run_id,
+                                                "idempotency_key": route_task.idempotency_key,
+                                                "event_type": _event_type,
+                                            },
+                                            board_policy,
+                                            subscription_key=(
+                                                route_sub["platform"],
+                                                route_sub["chat_id"],
+                                                route_sub.get("thread_id") or "",
+                                            ),
+                                        )
+                                    except ValueError as route_exc:
+                                        logger.warning(
+                                            "kanban notifier: board policy refused task %s on %s: %s",
+                                            _route_task_id, slug, route_exc,
+                                        )
+                                # The origin row may have been replaced, so
+                                # claim only from the refreshed destination.
+                                subs = _kb.list_notify_subs(conn)
                             if not subs:
                                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
                             for sub in subs:
@@ -313,13 +379,14 @@ class GatewayKanbanWatchersMixin:
                                             sub.get("task_id"), platform or "<missing>",
                                         )
                                         continue
-                                    old_cursor, cursor, events = _kb.claim_unseen_events_for_sub(
+                                    claim_token, old_cursor, cursor, events = _kb.lease_notify_events_for_sub(
                                         conn,
                                         task_id=sub["task_id"],
                                         platform=sub["platform"],
                                         chat_id=sub["chat_id"],
                                         thread_id=sub.get("thread_id") or "",
                                         kinds=TERMINAL_KINDS,
+                                        lease_seconds=DELIVERY_LEASE_SECONDS,
                                     )
                                     if not events:
                                         continue
@@ -332,6 +399,7 @@ class GatewayKanbanWatchersMixin:
                                         "sub": sub,
                                         "old_cursor": old_cursor,
                                         "cursor": cursor,
+                                        "claim_token": claim_token,
                                         "events": events,
                                         "task": task,
                                         "board": slug,
@@ -357,10 +425,17 @@ class GatewayKanbanWatchersMixin:
                     try:
                         plat = _Platform(platform_str)
                     except ValueError:
-                        # Unknown platform string; skip and advance cursor so
-                        # we don't replay forever.
+                        # An unknown transport cannot deliver. Keep the event
+                        # durable for operator repair instead of ACKing and
+                        # silently losing it.
+                        logger.warning(
+                            "kanban notifier: unknown platform %r for %s; retaining lease",
+                            platform_str, sub["task_id"],
+                        )
                         await asyncio.to_thread(
-                            self._kanban_advance, sub, d["cursor"], board_slug,
+                            self._kanban_rewind, sub, d["cursor"],
+                            d.get("old_cursor", 0), board_slug,
+                            d.get("claim_token"),
                         )
                         continue
                     sub_profile = sub.get("notifier_profile") or ""
@@ -385,6 +460,7 @@ class GatewayKanbanWatchersMixin:
                             d["cursor"],
                             d.get("old_cursor", 0),
                             board_slug,
+                            d.get("claim_token"),
                         )
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
@@ -493,6 +569,33 @@ class GatewayKanbanWatchersMixin:
                         )
                         if sub.get("thread_id") and not metadata.get("thread_id"):
                             metadata["thread_id"] = sub["thread_id"]
+                        if metadata.get("routing_origin") == "kanban":
+                            # Event identity is transport metadata, not only
+                            # presentation text.  The event's run_id is more
+                            # authoritative than a task pointer cleared on
+                            # completion, so it wins when present.
+                            metadata["task_id"] = sub["task_id"]
+                            if getattr(ev, "run_id", None) is not None:
+                                metadata["run_id"] = ev.run_id
+                            metadata.setdefault("correlation_id", sub["task_id"])
+                            metadata.setdefault("destination_thread_id", sub.get("thread_id") or "")
+                            # Stable across lease expiry/retry. Transports that
+                            # support idempotency can use this as their key;
+                            # logs/fakes can prove that a retry is the same
+                            # logical delivery rather than a new notification.
+                            metadata["delivery_id"] = (
+                                f"kanban:{board_slug or 'default'}:"
+                                f"{sub['task_id']}:{ev.id}"
+                            )
+                            identity = [f"task={metadata['task_id']}"]
+                            if metadata.get("run_id") is not None:
+                                identity.append(f"run={metadata['run_id']}")
+                            if metadata.get("correlation_id"):
+                                identity.append(f"corr={metadata['correlation_id']}")
+                            if metadata.get("lane"):
+                                identity.append(f"lane={metadata['lane']}")
+                            identity.append(f"dest={metadata['destination_thread_id']}")
+                            msg = f"{msg}\n↳ {' '.join(identity)}"
                         # Adapters with no push channel (the API server —
                         # ``supports_async_delivery = False``) can NEVER
                         # satisfy a text-send: ``send()`` always reports
@@ -521,8 +624,9 @@ class GatewayKanbanWatchersMixin:
                             # the self-post outcome, not by skipping the send.
                             continue
                         try:
-                            _send_res = await adapter.send(
-                                sub["chat_id"], msg, metadata=metadata,
+                            _send_res = await asyncio.wait_for(
+                                adapter.send(sub["chat_id"], msg, metadata=metadata),
+                                timeout=DELIVERY_SEND_TIMEOUT_SECONDS,
                             )
                             # A SendResult(success=False) without an exception
                             # (returned by push-capable adapters on a genuine
@@ -551,12 +655,15 @@ class GatewayKanbanWatchersMixin:
                             # we never spam attachments on retries.
                             if kind == "completed":
                                 try:
-                                    await self._deliver_kanban_artifacts(
-                                        adapter=adapter,
-                                        chat_id=sub["chat_id"],
-                                        metadata=metadata,
-                                        event_payload=getattr(ev, "payload", None),
-                                        task=task,
+                                    await asyncio.wait_for(
+                                        self._deliver_kanban_artifacts(
+                                            adapter=adapter,
+                                            chat_id=sub["chat_id"],
+                                            metadata=metadata,
+                                            event_payload=getattr(ev, "payload", None),
+                                            task=task,
+                                        ),
+                                        timeout=30,
                                     )
                                 except Exception as art_exc:
                                     logger.debug(
@@ -576,23 +683,21 @@ class GatewayKanbanWatchersMixin:
                             )
                             if fails >= MAX_SEND_FAILURES:
                                 logger.warning(
-                                    "kanban notifier: dropping subscription "
-                                    "%s on %s after %d consecutive send failures",
+                                    "kanban notifier: quarantining durable delivery "
+                                    "%s on %s after %d consecutive send failures; "
+                                    "subscription retained for recovery",
                                     sub["task_id"], platform_str, fails,
                                 )
-                                await asyncio.to_thread(self._kanban_unsub, sub, board_slug)
-                                sub_fail_counts.pop(sub_key, None)
-                            else:
-                                await asyncio.to_thread(
-                                    self._kanban_rewind,
-                                    sub,
-                                    d["cursor"],
-                                    d.get("old_cursor", 0),
-                                    board_slug,
-                                )
-                            # Rewind the pre-send claim on transient failure so
-                            # a later tick can retry. After too many failures,
-                            # dropping the subscription is the terminal action.
+                            await asyncio.to_thread(
+                                self._kanban_rewind,
+                                sub,
+                                d["cursor"],
+                                d.get("old_cursor", 0),
+                                board_slug,
+                                d.get("claim_token"),
+                            )
+                            # Never delete a failed delivery. A later tick can
+                            # retry after transport/operator recovery.
                             break
                     else:
                         # All text pings delivered (or intentionally skipped
@@ -646,10 +751,13 @@ class GatewayKanbanWatchersMixin:
                             from gateway.wake import deliver_wake
 
                             try:
-                                await deliver_wake(
-                                    adapter,
-                                    text=_synth,
-                                    session_id=_session_key,
+                                await asyncio.wait_for(
+                                    deliver_wake(
+                                        adapter,
+                                        text=_synth,
+                                        session_id=_session_key,
+                                    ),
+                                    timeout=DELIVERY_SEND_TIMEOUT_SECONDS,
                                 )
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
@@ -667,32 +775,42 @@ class GatewayKanbanWatchersMixin:
                                 )
                                 if fails >= MAX_SEND_FAILURES:
                                     logger.warning(
-                                        "kanban notifier: dropping subscription "
-                                        "%s on %s after %d consecutive wake failures",
+                                        "kanban notifier: quarantining durable wake "
+                                        "%s on %s after %d consecutive failures; "
+                                        "subscription retained for recovery",
                                         sub["task_id"], platform_str, fails,
                                     )
-                                    await asyncio.to_thread(self._kanban_unsub, sub, board_slug)
-                                    sub_fail_counts.pop(sub_key, None)
-                                else:
-                                    # Rewind the pre-send claim so the next
-                                    # tick retries the self-post — the event
-                                    # is NOT lost.
-                                    await asyncio.to_thread(
-                                        self._kanban_rewind,
-                                        sub,
-                                        d["cursor"],
-                                        d.get("old_cursor", 0),
-                                        board_slug,
-                                    )
+                                # Rewind the pre-send claim so the next tick
+                                # retries the self-post — the event is NOT lost.
+                                await asyncio.to_thread(
+                                    self._kanban_rewind,
+                                    sub,
+                                    d["cursor"],
+                                    d.get("old_cursor", 0),
+                                    board_slug,
+                                    d.get("claim_token"),
+                                )
                                 continue
 
                         # Delivery complete (text ping for push adapters, wake
                         # self-post for non-push): advance cursor. The cursor
                         # is the dedup mechanism — it prevents re-delivery
                         # of the same event on subsequent ticks.
-                        await asyncio.to_thread(
+                        acknowledged = await asyncio.to_thread(
                             self._kanban_advance, sub, d["cursor"], board_slug,
+                            d.get("claim_token"),
                         )
+                        if not acknowledged:
+                            # The lease may have expired or changed owner while
+                            # the external send was in flight. Never remove the
+                            # row in that case: the current owner must retain
+                            # authority to ACK/recover it.
+                            logger.warning(
+                                "kanban notifier: delivery sent but lease ACK lost for %s; "
+                                "subscription retained (delivery_id remains stable)",
+                                sub["task_id"],
+                            )
+                            continue
                         if not _is_push_adapter:
                             # Nothing left to deliver on this path (the wake,
                             # if any, already succeeded above).
@@ -778,7 +896,8 @@ class GatewayKanbanWatchersMixin:
 
     def _kanban_advance(
         self, sub: dict, cursor: int, board: Optional[str] = None,
-    ) -> None:
+        claim_token: Optional[str] = None,
+    ) -> bool:
         """Sync helper: advance a subscription's cursor. Runs in to_thread.
 
         ``board`` scopes the DB connection to the board that owns this
@@ -787,14 +906,26 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_db as _kb
         conn = _kb.connect(board=board)
         try:
-            _kb.advance_notify_cursor(
-                conn,
-                task_id=sub["task_id"],
-                platform=sub["platform"],
-                chat_id=sub["chat_id"],
-                thread_id=sub.get("thread_id") or "",
-                new_cursor=cursor,
-            )
+            if claim_token:
+                return _kb.ack_notify_event_lease(
+                    conn,
+                    task_id=sub["task_id"],
+                    platform=sub["platform"],
+                    chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "",
+                    claim_token=claim_token,
+                    new_cursor=cursor,
+                )
+            else:
+                _kb.advance_notify_cursor(
+                    conn,
+                    task_id=sub["task_id"],
+                    platform=sub["platform"],
+                    chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "",
+                    new_cursor=cursor,
+                )
+                return True
         finally:
             conn.close()
 
@@ -818,20 +949,31 @@ class GatewayKanbanWatchersMixin:
         claimed_cursor: int,
         old_cursor: int,
         board: Optional[str] = None,
+        claim_token: Optional[str] = None,
     ) -> None:
         """Sync helper: undo a claimed notification cursor after send failure."""
         from hermes_cli import kanban_db as _kb
         conn = _kb.connect(board=board)
         try:
-            _kb.rewind_notify_cursor(
-                conn,
-                task_id=sub["task_id"],
-                platform=sub["platform"],
-                chat_id=sub["chat_id"],
-                thread_id=sub.get("thread_id") or "",
-                claimed_cursor=claimed_cursor,
-                old_cursor=old_cursor,
-            )
+            if claim_token:
+                _kb.release_notify_event_lease(
+                    conn,
+                    task_id=sub["task_id"],
+                    platform=sub["platform"],
+                    chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "",
+                    claim_token=claim_token,
+                )
+            else:
+                _kb.rewind_notify_cursor(
+                    conn,
+                    task_id=sub["task_id"],
+                    platform=sub["platform"],
+                    chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "",
+                    claimed_cursor=claimed_cursor,
+                    old_cursor=old_cursor,
+                )
         finally:
             conn.close()
 

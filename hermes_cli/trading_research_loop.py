@@ -1104,7 +1104,14 @@ def _local_human_verifier(expected_confirmation: str) -> Callable[[Any], Optiona
     def verify(attestation: Any) -> Optional[str]:
         confirmation = attestation.get("confirmation") if isinstance(attestation, Mapping) else attestation
         if isinstance(confirmation, str) and hmac.compare_digest(confirmation, expected_confirmation):
-            return f"human:local-cli:{getpass.getuser()}"
+            # ``getpass.getuser()`` raises when Windows service accounts have
+            # none of LOGNAME/USER/LNAME/USERNAME and pwd is unavailable.
+            # Recovery must remain auditable without crashing that environment.
+            try:
+                username = getpass.getuser()
+            except (ImportError, KeyError, OSError):
+                username = os.environ.get("USERNAME") or os.environ.get("USER") or "unknown-windows-user"
+            return f"human:local-cli:{username}"
         return None
 
     return verify
