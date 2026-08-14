@@ -35,6 +35,63 @@ def _assert_inherited_notify_sub(subs: list[dict]) -> None:
     assert subs[0]["notifier_profile"] == "default"
 
 
+def test_notify_resolve_cli_confirmation_evidence_and_dispatch(
+    kanban_home, monkeypatch, capsys
+):
+    from hermes_cli.kanban import _cmd_notify_resolve
+
+    base = dict(
+        task_id="task-1",
+        platform="telegram",
+        chat_id="chat1",
+        thread_id="topic1",
+        claim_token="claim-1",
+        event_id=42,
+        delivery_id="delivery-1",
+        subscriber_hash="a" * 64,
+        outcome="delivered",
+        reason="verified transport audit",
+        actor="operator@example.test",
+        transport_message_id="message-42",
+        confirm_delivery_id="delivery-1",
+    )
+    with pytest.raises(ValueError, match="confirm-delivery-id"):
+        _cmd_notify_resolve(
+            SimpleNamespace(**{**base, "confirm_delivery_id": "different"})
+        )
+    with pytest.raises(ValueError, match="transport-message-id"):
+        _cmd_notify_resolve(
+            SimpleNamespace(**{**base, "transport_message_id": None})
+        )
+
+    calls = []
+
+    def resolve(_conn, **kwargs):
+        calls.append(kwargs)
+        return True
+
+    monkeypatch.setattr(kb, "resolve_notify_event_delivery", resolve)
+    assert _cmd_notify_resolve(SimpleNamespace(**base)) == 0
+    assert len(calls) == 1
+    assert calls[0]["delivery_id"] == "delivery-1"
+    assert calls[0]["outcome"] == "delivered"
+    assert calls[0]["receipt"]["transport_message_id"] == "message-42"
+    assert "Resolved delivery-1 as delivered" in capsys.readouterr().out
+
+    evidence_path = kanban_home / "artifact-evidence.json"
+    evidence_path.write_text(
+        '{"attempted":1,"delivered":1,"failed":0,'
+        '"items":[{"index":0,"kind":"document","status":"delivered"}]}',
+        encoding="utf-8",
+    )
+    assert _cmd_notify_resolve(
+        SimpleNamespace(**{**base, "artifact_evidence_json": evidence_path})
+    ) == 0
+    assert calls[-1]["receipt"]["artifacts"]["items"] == [
+        {"index": 0, "kind": "document", "status": "delivered"}
+    ]
+
+
 def test_create_task_inherits_parent_notify_subscriptions(kanban_home):
     conn = kb.connect()
     try:
@@ -706,9 +763,7 @@ async def test_notifier_uploads_artifacts_on_completion(kanban_home, tmp_path, m
 
 @pytest.mark.asyncio
 async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_path, monkeypatch):
-    """Missing artifact paths are silently skipped — they may have been
-    referenced by name only. The notifier must not crash and must still
-    deliver any artifacts that do exist."""
+    """A missing explicitly declared artifact quarantines before transport."""
     import hermes_cli.kanban_db as kb
     from gateway.run import GatewayRunner
     from gateway.config import Platform
@@ -744,10 +799,125 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
 
     fake_adapter = MagicMock()
     fake_adapter.name = "telegram"
+    fake_adapter.supports_async_delivery = True
+    fake_adapter.send = AsyncMock()
+    fake_adapter.send_document = AsyncMock()
+    fake_adapter.send_multiple_images = AsyncMock()
+    from gateway.platforms.base import BasePlatformAdapter
+    fake_adapter.extract_local_files = BasePlatformAdapter.extract_local_files
 
-    documents_uploaded: list = []
+    runner.adapters = {Platform.TELEGRAM: fake_adapter}
 
-    async def _send(chat_id, msg, metadata=None):
+    _orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(delay):
+        if delay == 5:
+            return None
+        runner._running = False
+        await _orig_sleep(0)
+
+    with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
+        await asyncio.wait_for(
+            runner._kanban_notifier_watcher(interval=1),
+            timeout=10.0,
+        )
+
+    fake_adapter.send.assert_not_awaited()
+    fake_adapter.send_document.assert_not_awaited()
+    fake_adapter.send_multiple_images.assert_not_awaited()
+    conn = kb.connect()
+    try:
+        [completed] = [
+            event for event in kb.list_events(conn, tid) if event.kind == "completed"
+        ]
+        [sub] = kb.list_notify_subs(conn, tid)
+        assert sub["last_event_id"] < completed.id
+        assert sub["delivery_claim_cursor"] == completed.id
+        assert sub["delivery_claim_token"]
+        assert sub["delivery_claim_expires"] is None
+        [unknown] = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'notification_delivery_unknown'",
+            (tid,),
+        ).fetchall()
+        acked = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? "
+            "AND kind = 'notification_delivery_acked'",
+            (tid,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+    import json as _json
+    receipt = _json.loads(unknown["payload"])["receipt"]
+    assert acked == 0
+    assert receipt["status"] == "delivery_incomplete"
+    assert receipt["error_kind"] == "artifact_admission_failed"
+    assert receipt["artifacts"] == {
+        "attempted": 2,
+        "delivered": 0,
+        "failed": 1,
+        "items": [
+            {"index": 0, "kind": "document", "status": "pending"},
+            {
+                "index": 1,
+                "kind": "document",
+                "status": "rejected",
+                "error_kind": "artifact_missing",
+            },
+        ],
+    }
+    serialized = _json.dumps(receipt, sort_keys=True)
+    assert str(real_pdf) not in serialized
+    assert "definitely-does-not-exist.pdf" not in serialized
+
+
+@pytest.mark.asyncio
+async def test_notifier_skips_missing_prose_reference_and_delivers_valid_artifact(
+    kanban_home, tmp_path, monkeypatch
+):
+    """A missing path mentioned only in prose remains best-effort."""
+    from gateway.config import Platform
+    from gateway.platforms.base import BasePlatformAdapter
+    from gateway.run import GatewayRunner
+    from tools import kanban_tools as kt
+
+    conn = kb.connect()
+    try:
+        tid = kb.create_task(conn, title="prose reference", assignee="worker1")
+        task = kb.get_task(conn, tid)
+        workspace = kb.resolve_workspace(task)
+        kb.set_workspace_path(conn, tid, workspace)
+        real_pdf = workspace / "real-prose.pdf"
+        real_pdf.write_bytes(b"%PDF-fake")
+        missing_reference = workspace / "missing-reference.pdf"
+        kb.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat1")
+    finally:
+        conn.close()
+
+    import os
+    os.environ["HERMES_KANBAN_TASK"] = tid
+    try:
+        out = kt._handle_complete(
+            {
+                "summary": f"valid deliverable; reference only {missing_reference}",
+                "artifacts": [str(real_pdf)],
+            }
+        )
+    finally:
+        os.environ.pop("HERMES_KANBAN_TASK", None)
+    import json as _json
+    assert _json.loads(out)["ok"] is True
+
+    runner = object.__new__(GatewayRunner)
+    runner._running = True
+    runner._kanban_sub_fail_counts = {}
+    fake_adapter = MagicMock()
+    fake_adapter.name = "telegram"
+    fake_adapter.supports_async_delivery = True
+    documents_uploaded = []
+
+    async def _send(_chat_id, _msg, metadata=None):
         runner._running = False
 
     async def _send_document(chat_id, file_path, metadata=None, **_kw):
@@ -756,9 +926,7 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
     fake_adapter.send = AsyncMock(side_effect=_send)
     fake_adapter.send_document = AsyncMock(side_effect=_send_document)
     fake_adapter.send_multiple_images = AsyncMock()
-    from gateway.platforms.base import BasePlatformAdapter
     fake_adapter.extract_local_files = BasePlatformAdapter.extract_local_files
-
     runner.adapters = {Platform.TELEGRAM: fake_adapter}
 
     _orig_sleep = asyncio.sleep
@@ -768,10 +936,35 @@ async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_p
 
     with patch("gateway.run.asyncio.sleep", side_effect=_fast_sleep):
         await asyncio.wait_for(
-            runner._kanban_notifier_watcher(interval=1),
-            timeout=10.0,
+            runner._kanban_notifier_watcher(interval=1), timeout=10.0
         )
 
-    # Only the real file was uploaded.
     assert len(documents_uploaded) == 1
-    assert "real.pdf" in documents_uploaded[0]
+    assert documents_uploaded[0].endswith("real-prose.pdf")
+    conn = kb.connect()
+    try:
+        [completed] = [
+            event for event in kb.list_events(conn, tid) if event.kind == "completed"
+        ]
+        assert len(completed.payload["artifacts"]) == 1
+        assert "prose_artifacts" not in completed.payload
+        [acked] = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'notification_delivery_acked'",
+            (tid,),
+        ).fetchall()
+        unknown_count = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? "
+            "AND kind = 'notification_delivery_unknown'",
+            (tid,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    receipt = _json.loads(acked["payload"])["receipt"]
+    assert unknown_count == 0
+    assert receipt["artifacts"] == {
+        "attempted": 1,
+        "delivered": 1,
+        "failed": 0,
+        "items": [{"index": 0, "kind": "document", "status": "delivered"}],
+    }

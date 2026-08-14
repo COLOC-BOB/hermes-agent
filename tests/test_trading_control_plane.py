@@ -258,6 +258,28 @@ def test_capability_discovery_reads_real_profile_assets_and_redacts_mcp(
     assert "must-not-leak" not in json.dumps(discovered)
 
 
+def test_capability_discovery_accepts_single_external_skill_directory(
+    tmp_path: Path,
+):
+    profile_home = tmp_path / "profile"
+    profile_home.mkdir()
+    external = tmp_path / "shared-skills"
+    skill = external / "kronos-forecasting"
+    skill.mkdir(parents=True)
+    skill.joinpath("SKILL.md").write_text(
+        "---\nname: kronos-forecasting\n---\n# Kronos\n", encoding="utf-8"
+    )
+
+    discovered = discover_profile_capabilities(
+        "kronos",
+        profile_home=profile_home,
+        config={"skills": {"external_dirs": str(external)}},
+        toolset_resolver=lambda _config, _platform: set(),
+    )
+
+    assert discovered["skills"] == ["kronos-forecasting"]
+
+
 def test_recovery_planner_is_bounded_and_honors_retry_budget():
     projection = {
         "tasks": {
@@ -609,6 +631,184 @@ def test_pulse_delegates_running_retry_to_dispatcher_and_audits_idempotently(
     assert first["projection"]["recovery_audit"][0]["task_id"] == "stale"
 
 
+def test_transient_recovery_applies_for_latest_run_and_replays_idempotently(
+    board: sqlite3.Connection, tmp_path: Path
+):
+    _task(board, "transient-current", assignee="tester", status="ready")
+    board.commit()
+    assert kb.block_task(
+        board,
+        "transient-current",
+        reason="qualification transient blocker",
+        kind="transient",
+    )
+    projection = TradingResearchLoopV2(
+        board, cache_path=tmp_path / "state.json", policy=_Policy()
+    ).rebuild(persist=False)
+    decisions = plan_recovery(projection, now=200)
+
+    assert len(decisions) == 1
+    assert decisions[0].task_id == "transient-current"
+    assert decisions[0].run_id is not None
+    first = apply_recovery_plan(board, decisions)
+    replay = apply_recovery_plan(board, decisions)
+
+    assert first[0]["outcome"] == "released_to_dispatcher"
+    assert first[0]["mutated"] is True
+    assert kb.get_task(board, "transient-current").status == "ready"
+    assert replay[0]["outcome"] == "released_to_dispatcher"
+    assert replay[0]["idempotent_replay"] is True
+    assert board.execute(
+        "SELECT COUNT(*) FROM task_events "
+        "WHERE task_id = 'transient-current' AND kind = 'control_plane_recovery'"
+    ).fetchone()[0] == 1
+
+
+def test_recovery_planner_ignores_terminal_tasks_with_historical_errors(
+    board: sqlite3.Connection, tmp_path: Path
+):
+    _task(board, "terminal-error", assignee="tester", status="ready")
+    board.commit()
+    claimed = kb.claim_task(board, "terminal-error", claimer="qualification-test")
+    assert claimed is not None
+    assert kb.complete_task(
+        board,
+        "terminal-error",
+        summary="Iteration budget exhausted (30/30)",
+    )
+    board.execute(
+        "UPDATE task_runs SET error = ? WHERE id = ?",
+        ("Iteration budget exhausted (30/30)", claimed.current_run_id),
+    )
+    board.commit()
+
+    projection = TradingResearchLoopV2(
+        board, cache_path=tmp_path / "state.json", policy=_Policy()
+    ).rebuild(persist=False)
+
+    assert plan_recovery(projection, now=200) == []
+
+
+def test_recovery_rejects_stale_decision_without_mutating_new_attempt(
+    board: sqlite3.Connection, tmp_path: Path
+):
+    _task(board, "transient-stale", assignee="tester", status="ready")
+    board.commit()
+    assert kb.block_task(
+        board,
+        "transient-stale",
+        reason="qualification transient blocker",
+        kind="transient",
+    )
+    projection = TradingResearchLoopV2(
+        board, cache_path=tmp_path / "state.json", policy=_Policy()
+    ).rebuild(persist=False)
+    decisions = plan_recovery(projection, now=200)
+    assert len(decisions) == 1
+    planned_run_id = decisions[0].run_id
+    assert planned_run_id is not None
+
+    assert kb.unblock_task(board, "transient-stale")
+    claimed = kb.claim_task(board, "transient-stale", claimer="qualification-test")
+    assert claimed is not None
+    assert claimed.current_run_id is not None
+    assert claimed.current_run_id != planned_run_id
+    before = kb.get_task(board, "transient-stale")
+
+    first = apply_recovery_plan(board, decisions)
+    after = kb.get_task(board, "transient-stale")
+    replay = apply_recovery_plan(board, decisions)
+
+    assert first[0]["outcome"] == "stale_decision"
+    assert first[0]["mutated"] is False
+    assert first[0]["detail"] == (
+        f"planned_run_id={planned_run_id}; latest_run_id={claimed.current_run_id}"
+    )
+    assert after.status == before.status == "running"
+    assert after.current_run_id == before.current_run_id == claimed.current_run_id
+    assert after.claim_lock == before.claim_lock == "qualification-test"
+    assert replay[0]["outcome"] == "stale_decision"
+    assert replay[0]["idempotent_replay"] is True
+    assert replay[0]["event_id"] == first[0]["event_id"]
+    assert board.execute(
+        "SELECT COUNT(*) FROM task_events "
+        "WHERE task_id = 'transient-stale' AND kind = 'control_plane_recovery'"
+    ).fetchone()[0] == 1
+
+
+def test_recovery_unblock_cas_rejects_run_started_after_precheck(
+    board: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _task(board, "transient-race", assignee="tester", status="ready")
+    board.commit()
+    assert kb.block_task(
+        board,
+        "transient-race",
+        reason="qualification transient blocker",
+        kind="transient",
+    )
+    projection = TradingResearchLoopV2(
+        board, cache_path=tmp_path / "state.json", policy=_Policy()
+    ).rebuild(persist=False)
+    decisions = plan_recovery(projection, now=200)
+    assert len(decisions) == 1
+    planned_run_id = int(decisions[0].run_id)
+
+    real_unblock = kb.unblock_task
+    race: dict[str, int] = {"calls": 0}
+
+    def start_new_run_before_atomic_unblock(
+        conn: sqlite3.Connection,
+        task_id: str,
+        *,
+        expected_latest_run_id: int | None = None,
+    ) -> bool:
+        race["calls"] += 1
+        assert expected_latest_run_id == planned_run_id
+        with kb.write_txn(conn):
+            run = conn.execute(
+                "INSERT INTO task_runs "
+                "(task_id, profile, status, claim_lock, started_at) "
+                "VALUES (?, 'tester', 'running', 'race-claim', 201)",
+                (task_id,),
+            )
+            race["run_id"] = int(run.lastrowid)
+            conn.execute(
+                "UPDATE tasks SET status = 'running', current_run_id = ?, "
+                "claim_lock = 'race-claim' WHERE id = ?",
+                (race["run_id"], task_id),
+            )
+        return real_unblock(
+            conn,
+            task_id,
+            expected_latest_run_id=expected_latest_run_id,
+        )
+
+    monkeypatch.setattr(kb, "unblock_task", start_new_run_before_atomic_unblock)
+    first = apply_recovery_plan(board, decisions)
+    replay = apply_recovery_plan(board, decisions)
+    task = kb.get_task(board, "transient-race")
+
+    assert race["calls"] == 1
+    assert first[0]["outcome"] == "stale_decision"
+    assert first[0]["mutated"] is False
+    assert first[0]["detail"] == (
+        f"planned_run_id={planned_run_id}; latest_run_id={race['run_id']}"
+    )
+    assert task.status == "running"
+    assert task.current_run_id == race["run_id"]
+    assert task.claim_lock == "race-claim"
+    assert replay[0]["outcome"] == "stale_decision"
+    assert replay[0]["idempotent_replay"] is True
+    assert replay[0]["event_id"] == first[0]["event_id"]
+    assert board.execute(
+        "SELECT COUNT(*) FROM task_events "
+        "WHERE task_id = 'transient-race' AND kind = 'control_plane_recovery'"
+    ).fetchone()[0] == 1
+
+
 def test_pulse_purges_terminal_subscriptions_without_reposting(
     board: sqlite3.Connection, tmp_path: Path
 ):
@@ -767,6 +967,61 @@ def test_pulse_repairs_archived_dependency_once_via_native_unlink(
         "SELECT COUNT(*) FROM task_events WHERE task_id = 'waiting-child' "
         "AND kind = 'control_plane_recovery'"
     ).fetchone()[0] == 1
+
+
+def test_dependency_repair_cas_preserves_link_when_new_run_starts(
+    board: sqlite3.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _task(board, "race-parent", assignee="researcher", status="archived")
+    _task(board, "race-child", assignee="developer", status="ready")
+    board.execute(
+        "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+        ("race-parent", "race-child"),
+    )
+    board.commit()
+    assert kb.block_task(
+        board,
+        "race-child",
+        reason="waiting on archived dependency",
+        kind="needs_input",
+    )
+    projection = TradingResearchLoopV2(
+        board, cache_path=tmp_path / "state.json", policy=_Policy()
+    ).rebuild(persist=False)
+    [decision] = [
+        item
+        for item in plan_recovery(projection, now=200)
+        if item.task_id == "race-child"
+    ]
+    planned_run_id = decision.run_id
+    assert planned_run_id is not None
+
+    original_unlink = kb.unlink_tasks
+
+    def interleaved_unlink(conn, parent_id, child_id, **kwargs):
+        promoted, error = kb.promote_task(
+            conn,
+            child_id,
+            actor="qualification-operator",
+            reason="concurrent retry",
+        )
+        assert promoted, error
+        claimed = kb.claim_task(conn, child_id, claimer="new-dispatcher-attempt")
+        assert claimed is not None
+        return original_unlink(conn, parent_id, child_id, **kwargs)
+
+    monkeypatch.setattr(kb, "unlink_tasks", interleaved_unlink)
+    [result] = apply_recovery_plan(board, [decision])
+    task = kb.get_task(board, "race-child")
+
+    assert result["outcome"] == "stale_decision", result.get("detail")
+    assert result["mutated"] is False
+    assert task.status == "running"
+    assert task.claim_lock == "new-dispatcher-attempt"
+    assert task.current_run_id != planned_run_id
+    assert kb.parent_ids(board, "race-child") == ["race-parent"]
 
 
 def test_pulse_audits_stale_worker_at_retry_cap_without_competing_with_dispatcher(

@@ -364,6 +364,60 @@ def test_reroute_waits_for_active_delivery_lease_then_preserves_cursor(policy):
     assert tuple(row) == ("1674", 7)
 
 
+def test_reroute_preserves_nonexpiring_delivery_intent_without_replay(policy):
+    conn = _subscription_conn()
+    conn.execute(
+        "INSERT INTO kanban_notify_subs "
+        "(task_id, platform, chat_id, thread_id, created_at, last_event_id, "
+        "delivery_claim_token, delivery_claim_expires, delivery_claim_cursor) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        ("quarantined", "telegram", "chat-7", "16", 1, 7, "owner-null", 8),
+    )
+    conn.execute(
+        "INSERT INTO task_events (id, task_id, kind, payload, created_at) "
+        "VALUES (8, 'quarantined', 'completed', '{}', 2)"
+    )
+    intent_payload = json.dumps(
+        {
+            "source_event_id": 8,
+            "delivery_id": "subscriber-scoped-intent",
+        },
+        sort_keys=True,
+    )
+    conn.execute(
+        "INSERT INTO task_events (id, task_id, kind, payload, created_at) "
+        "VALUES (9, 'quarantined', 'notification_delivery_inflight', ?, 3)",
+        (intent_payload,),
+    )
+    task = SimpleNamespace(
+        id="quarantined",
+        assignee="reviewer",
+        current_step_key="independent_review",
+    )
+
+    held = sync_task_subscription(conn, task, policy)
+
+    assert held["action"] == "delivery_in_flight"
+    rows = conn.execute(
+        "SELECT thread_id, last_event_id, delivery_claim_token, "
+        "delivery_claim_expires, delivery_claim_cursor "
+        "FROM kanban_notify_subs WHERE task_id = 'quarantined'"
+    ).fetchall()
+    assert len(rows) == 1
+    assert tuple(rows[0]) == ("16", 7, "owner-null", None, 8)
+    persisted_intent = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = 'quarantined' "
+        "AND kind = 'notification_delivery_inflight'"
+    ).fetchone()
+    assert persisted_intent["payload"] == intent_payload
+    # The old destination remains the sole owner; routing did not manufacture
+    # a second row whose cursor could replay the completed source event.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = 'quarantined' "
+        "AND thread_id = '1674'"
+    ).fetchone()[0] == 0
+
+
 def test_sync_participates_in_outer_transaction_and_rolls_back_with_task(policy):
     conn = _subscription_conn()
     conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, assignee TEXT)")
@@ -753,6 +807,73 @@ def test_notification_lease_retries_after_crash_and_acks_exactly_once(tmp_path, 
             thread_id="16", claim_token=token_2, new_cursor=cursor_2,
         ) is False
         assert kb.list_notify_subs(conn, task_id=task_id)[0]["last_event_id"] == cursor_2
+    finally:
+        conn.close()
+
+
+def test_gateway_and_pulse_route_identity_do_not_oscillate_legacy_subscription(
+    tmp_path, monkeypatch, policy
+):
+    from gateway.kanban_watchers import _kanban_subscription_route_task
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    kb.write_board_metadata("trading-research", name="Trading Research")
+    conn = kb.connect(board="trading-research")
+    try:
+        task_id = kb.create_task(
+            conn,
+            title="legacy routed task",
+            assignee="tester",
+            board="trading-research",
+            idempotency_key="legacy-correlation",
+        )
+        kb.add_notify_sub(
+            conn,
+            task_id=task_id,
+            platform="telegram",
+            chat_id="chat-7",
+            delivery_metadata={
+                "correlation_id": "legacy-correlation",
+                "lane": "backtesting",
+            },
+        )
+        assert kb.block_task(
+            conn,
+            task_id,
+            reason="historical blocker",
+            kind="needs_input",
+        )
+        latest = kb.latest_run(conn, task_id)
+        assert latest is not None
+
+        # Control-pulse view enriches the legacy task from projected facts.
+        sync_task_subscription(
+            conn,
+            {
+                "id": task_id,
+                "assignee": "tester",
+                "lane": "backtesting",
+                "current_run_id": latest.id,
+                "correlation_id": "legacy-correlation",
+            },
+            policy,
+        )
+        [pulse_sub] = kb.list_notify_subs(conn, task_id=task_id)
+        pulse_metadata = dict(pulse_sub["delivery_metadata"])
+
+        task = kb.get_task(conn, task_id)
+        assert task is not None and task.current_run_id is None
+        watcher_identity = _kanban_subscription_route_task(
+            conn, kb, task, pulse_sub
+        )
+        sync_task_subscription(conn, watcher_identity, policy)
+        [watcher_sub] = kb.list_notify_subs(conn, task_id=task_id)
+
+        assert watcher_sub["delivery_metadata"] == pulse_metadata
+        assert pulse_metadata["lane"] == "backtesting"
+        assert pulse_metadata["run_id"] == latest.id
+        assert pulse_metadata["routing_reason"] == "lane:backtesting"
     finally:
         conn.close()
 
