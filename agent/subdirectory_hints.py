@@ -6,9 +6,10 @@ search_files, etc.), this module discovers and loads project context files
 are appended to the tool result so the model gets relevant context at the moment
 it starts working in a new area of the codebase.
 
-This complements the startup context loading in ``prompt_builder.py`` which only
-loads from the CWD.  Subdirectory hints are discovered lazily and injected into
-the conversation without modifying the system prompt (preserving prompt caching).
+This complements the root-to-workdir startup context loading in
+``prompt_builder.py``. Subdirectory hints are discovered lazily and injected
+into the conversation without modifying the system prompt (preserving prompt
+caching).
 
 Inspired by Block/goose's SubdirectoryHintTracker.
 """
@@ -40,11 +41,6 @@ _PATH_ARG_KEYS = {"path", "file_path", "workdir"}
 
 # Tools that take shell commands where we should extract paths
 _COMMAND_TOOLS = {"terminal"}
-
-# How many parent directories to walk up when looking for hints.
-# Prevents scanning all the way to / for deeply nested paths.
-_MAX_ANCESTOR_WALK = 5
-
 
 def _is_ancestor_or_same(a: Path, b: Path) -> bool:
     """Check if *a* is the same as or an ancestor of *b* (parent directory check)."""
@@ -115,14 +111,23 @@ class SubdirectoryHintTracker:
             if isinstance(cmd, str):
                 self._extract_paths_from_command(cmd, candidates)
 
-        return list(candidates)
+        # Apply broader instructions before closer ones so the latter have the
+        # final word, matching startup chain semantics. Sets alone make this
+        # order nondeterministic when one tool call first visits several levels.
+        return sorted(
+            candidates,
+            key=lambda path: (
+                len(path.relative_to(self.working_dir).parts),
+                str(path).casefold(),
+            ),
+        )
 
     def _add_path_candidate(self, raw_path: str, candidates: Set[Path]):
         """Resolve a raw path and add its directory + ancestors to candidates.
 
-        Walks up from the resolved directory toward the filesystem root,
-        stopping at the first directory already in ``_loaded_dirs`` (or after
-        ``_MAX_ANCESTOR_WALK`` levels).  This ensures that reading
+        Walks up from the resolved directory toward the workspace root,
+        stopping at the first directory already in ``_loaded_dirs``. This
+        ensures that reading
         ``project/src/main.py`` discovers ``project/AGENTS.md`` even when
         ``project/src/`` has no hint files of its own.
         """
@@ -134,8 +139,9 @@ class SubdirectoryHintTracker:
             # Use parent if it's a file path (has extension or doesn't exist as dir)
             if p.suffix or (p.exists() and p.is_file()):
                 p = p.parent
-            # Walk up ancestors — stop at already-loaded or root
-            for _ in range(_MAX_ANCESTOR_WALK):
+            # Walk all ancestors within the workspace. Validation below keeps
+            # this bounded at working_dir, even for deeply nested paths.
+            while True:
                 if p in self._loaded_dirs:
                     break
                 if self._is_valid_subdir(p):
@@ -150,16 +156,26 @@ class SubdirectoryHintTracker:
     def _extract_paths_from_command(self, cmd: str, candidates: Set[Path]):
         """Extract path-like tokens from a shell command string."""
         try:
-            tokens = shlex.split(cmd)
+            # POSIX tokenization treats Windows backslashes as escapes and can
+            # turn ``C:\repo\src`` into an unusable token. Non-POSIX mode
+            # preserves them; matching quotes are removed below.
+            tokens = shlex.split(cmd, posix=os.name != "nt")
         except ValueError:
             tokens = cmd.split()
 
-        for token in tokens:
+        for raw_token in tokens:
+            token = raw_token
+            if (
+                len(token) >= 2
+                and token[0] == token[-1]
+                and token[0] in {'"', "'"}
+            ):
+                token = token[1:-1]
             # Skip flags
             if token.startswith("-"):
                 continue
-            # Must look like a path (contains / or .)
-            if "/" not in token and "." not in token:
+            # Must look like a POSIX/Windows path or a filename.
+            if "/" not in token and "\\" not in token and "." not in token:
                 continue
             # Skip URLs
             if token.startswith(("http://", "https://", "git@")):

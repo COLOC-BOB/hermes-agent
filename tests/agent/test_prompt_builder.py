@@ -14,6 +14,7 @@ from agent.prompt_builder import (
     _skill_should_show,
     _find_hermes_md,
     _find_git_root,
+    _load_agents_md,
     _strip_yaml_frontmatter,
     build_skills_system_prompt,
     build_nous_subscription_prompt,
@@ -804,7 +805,7 @@ class TestBuildContextFilesPrompt:
         assert "ESLint" in result
 
     def test_agents_md_top_level_only(self, tmp_path):
-        """AGENTS.md is loaded from cwd only — subdirectory copies are ignored."""
+        """A file below the startup workdir is not loaded eagerly."""
         (tmp_path / "AGENTS.md").write_text("Top level instructions.")
         sub = tmp_path / "src"
         sub.mkdir()
@@ -812,6 +813,68 @@ class TestBuildContextFilesPrompt:
         result = build_context_files_prompt(cwd=str(tmp_path))
         assert "Top level" in result
         assert "Src-specific" not in result
+
+    def test_agents_md_chains_git_root_to_nested_workdir(self, tmp_path):
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "AGENTS.md").write_text("Root project instructions.")
+        scoped = tmp_path / "apps" / "desktop"
+        nested = scoped / "src" / "app"
+        nested.mkdir(parents=True)
+        (scoped / "AGENTS.md").write_text("Desktop-specific instructions.")
+
+        result = build_context_files_prompt(cwd=str(nested), skip_soul=True)
+
+        assert "Root project instructions" in result
+        assert "Desktop-specific instructions" in result
+        assert result.index("Root project instructions") < result.index(
+            "Desktop-specific instructions"
+        )
+        assert result.count("Root project instructions") == 1
+        assert result.count("Desktop-specific instructions") == 1
+        assert "apps/desktop/AGENTS.md" in result
+
+    def test_agents_md_chain_stops_at_git_root(self, tmp_path):
+        (tmp_path / "AGENTS.md").write_text("Unrelated parent instructions.")
+        repo = tmp_path / "repo"
+        nested = repo / "src"
+        nested.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / "AGENTS.md").write_text("Repository instructions.")
+
+        result = build_context_files_prompt(cwd=str(nested), skip_soul=True)
+
+        assert "Repository instructions" in result
+        assert "Unrelated parent instructions" not in result
+
+    def test_agents_md_without_git_root_checks_only_workdir(self, tmp_path):
+        (tmp_path / "AGENTS.md").write_text("Parent instructions.")
+        nested = tmp_path / "nested"
+        nested.mkdir()
+
+        result = build_context_files_prompt(cwd=str(nested), skip_soul=True)
+
+        assert result == ""
+
+    def test_agents_md_chain_uses_one_aggregate_cap(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"context_file_max_chars": 160},
+        )
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "AGENTS.md").write_text("ROOT_HEAD " + "r" * 220 + " ROOT_TAIL")
+        scoped = tmp_path / "src"
+        scoped.mkdir()
+        (scoped / "AGENTS.md").write_text(
+            "SCOPED_HEAD " + "s" * 220 + " SCOPED_TAIL"
+        )
+
+        result = _load_agents_md(scoped)
+
+        assert "ROOT_HEAD" in result
+        assert "SCOPED_TAIL" in result
+        assert result.count("truncated") == 1
+        assert str(tmp_path / "AGENTS.md") in result
+        assert str(scoped / "AGENTS.md") in result
 
     # --- .hermes.md / HERMES.md discovery ---
 
@@ -1723,5 +1786,3 @@ class TestParallelToolCallGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
-

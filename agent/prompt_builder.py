@@ -1942,23 +1942,63 @@ def _load_hermes_md(cwd_path: Path, context_length: Optional[int] = None) -> str
         return ""
 
 
-def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
-    """AGENTS.md — top-level only (no recursive walk)."""
-    for name in ["AGENTS.md", "agents.md"]:
-        candidate = cwd_path / name
-        if candidate.exists():
+def _build_agents_md_chain(cwd_path: Path) -> tuple[str, list[Path]]:
+    """Resolve, scan, and render the untruncated ``AGENTS.md`` chain.
+
+    One non-empty uppercase/lowercase file is selected per directory.  Without
+    a Git root, discovery is deliberately limited to the exact workdir so an
+    unrelated parent file cannot leak into the prompt. Each file is scanned
+    independently before the root-to-leaf chain is joined.
+    """
+    cwd_path = cwd_path.resolve()
+    repo_root = _find_git_root(cwd_path)
+    directories = [cwd_path]
+    if repo_root:
+        relative = cwd_path.relative_to(repo_root)
+        directories = [repo_root]
+        current = repo_root
+        for part in relative.parts:
+            current /= part
+            directories.append(current)
+
+    sections = []
+    source_paths = []
+    for directory in directories:
+        for name in ("AGENTS.md", "agents.md"):
+            candidate = directory / name
+            if not candidate.is_file():
+                continue
             try:
                 content = candidate.read_text(encoding="utf-8").strip()
-                if content:
-                    content = _scan_context_content(content, name)
-                    result = f"## {name}\n\n{content}"
-                    return _truncate_content(
-                        result, "AGENTS.md", context_length=context_length,
-                        read_path=str(candidate),
-                    )
+                if not content:
+                    continue
+                try:
+                    label = candidate.relative_to(repo_root).as_posix() if repo_root else name
+                except ValueError:
+                    label = name
+                content = _scan_context_content(content, label)
+                result = f"## {label}\n\n{content}"
+                sections.append(result)
+                source_paths.append(candidate)
+                break
             except Exception as e:
                 logger.debug("Could not read %s: %s", candidate, e)
-    return ""
+
+    return "\n\n".join(sections), source_paths
+
+
+def _load_agents_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
+    """Load and globally cap the root-to-workdir ``AGENTS.md`` chain."""
+    result, source_paths = _build_agents_md_chain(cwd_path)
+    if not result:
+        return ""
+    read_path = "; ".join(str(path) for path in source_paths)
+    return _truncate_content(
+        result,
+        "AGENTS.md chain",
+        context_length=context_length,
+        read_path=read_path,
+    )
 
 
 def _load_claude_md(cwd_path: Path, context_length: Optional[int] = None) -> str:
@@ -2023,7 +2063,7 @@ def build_context_files_prompt(
 
     Priority (first found wins — only ONE project context type is loaded):
       1. .hermes.md / HERMES.md  (walk to git root)
-      2. AGENTS.md / agents.md   (cwd only)
+      2. AGENTS.md / agents.md   (Git root through cwd; cwd only without Git)
       3. CLAUDE.md / claude.md   (cwd only)
       4. .cursorrules / .cursor/rules/*.mdc  (cwd only)
 

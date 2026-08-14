@@ -112,6 +112,19 @@ class TestSubdirectoryHintTracker:
         assert result is not None
         assert "Backend-specific instructions" in result
 
+    def test_terminal_quoted_path_with_spaces(self, project):
+        spaced = project / "front end"
+        spaced.mkdir()
+        (spaced / "AGENTS.md").write_text("Quoted path rules")
+
+        tracker = SubdirectoryHintTracker(working_dir=str(project))
+        result = tracker.check_tool_call(
+            "terminal", {"command": f'type "{spaced / "index.ts"}"'}
+        )
+
+        assert result is not None
+        assert "Quoted path rules" in result
+
     def test_relative_path(self, project):
         """Relative paths resolved against working_dir."""
         tracker = SubdirectoryHintTracker(working_dir=str(project))
@@ -208,6 +221,38 @@ class TestSubdirectoryHintTracker:
         )
         assert result is not None
         assert "Cursor rules for nested path" in result
+
+    def test_parent_hints_precede_closer_hints(self, tmp_path):
+        parent = tmp_path / "feature"
+        child = parent / "component"
+        child.mkdir(parents=True)
+        (parent / "AGENTS.md").write_text("Parent feature rules")
+        (child / "AGENTS.md").write_text("Closer component rules")
+
+        tracker = SubdirectoryHintTracker(working_dir=str(tmp_path))
+        result = tracker.check_tool_call(
+            "read_file", {"path": str(child / "view.ts")}
+        )
+
+        assert result is not None
+        assert result.index("Parent feature rules") < result.index(
+            "Closer component rules"
+        )
+
+    def test_discovers_hint_more_than_five_levels_above_file(self, tmp_path):
+        scoped = tmp_path / "apps" / "desktop"
+        scoped.mkdir(parents=True)
+        (scoped / "AGENTS.md").write_text("Deep desktop rules")
+        nested = scoped.joinpath("src", "app", "features", "chat", "parts", "leaf")
+        nested.mkdir(parents=True)
+
+        tracker = SubdirectoryHintTracker(working_dir=str(tmp_path))
+        result = tracker.check_tool_call(
+            "read_file", {"path": str(nested / "view.ts")}
+        )
+
+        assert result is not None
+        assert "Deep desktop rules" in result
 
     def test_hint_format_includes_path(self, project):
         """Discovered hints should indicate which file they came from."""
