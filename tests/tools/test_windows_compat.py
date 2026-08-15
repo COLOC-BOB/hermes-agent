@@ -5,6 +5,8 @@ and that each module uses a platform guard before invoking POSIX-only functions.
 """
 
 import ast
+import os
+import sys
 import pytest
 from pathlib import Path
 
@@ -97,3 +99,22 @@ class TestKillpgGuarded:
                 assert "_IS_WINDOWS" in context or "else:" in context, (
                     f"{relpath}:{i + 1} has unguarded os.killpg/os.getpgid call"
                 )
+
+
+def test_canonical_runner_preserves_msys_windows_known_folders():
+    """The hermetic runner must accept both native and MSYS env key casing."""
+    source = (PROJECT_ROOT / "scripts" / "run_tests.sh").read_text(
+        encoding="utf-8"
+    )
+
+    assert 'WINDOWS_SYSTEM_DRIVE="${SYSTEMDRIVE:-${SystemDrive:-}}"' in source
+    assert 'WINDOWS_PROGRAM_DATA="${PROGRAMDATA:-${ProgramData:-}}"' in source
+    assert 'SystemDrive="$WINDOWS_SYSTEM_DRIVE"' in source
+    assert 'ProgramData="$WINDOWS_PROGRAM_DATA"' in source
+
+    if sys.platform == "win32":
+        assert os.environ.get("SystemDrive")
+        assert os.environ.get("ProgramData")
+        assert "%SystemDrive%" not in os.path.expandvars(
+            r"%SystemDrive%\ProgramData"
+        )

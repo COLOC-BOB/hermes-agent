@@ -3946,11 +3946,117 @@ def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Att
     )
 
 
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    """Delete an attachment row and its on-disk blob. Returns the removed row.
+def _absolute_attachment_candidate(stored_path: str) -> Optional[Path]:
+    """Return a normalized absolute path without following the final symlink."""
+    try:
+        path = Path(stored_path).expanduser()
+        if not path.is_absolute() or not path.name or path.name in {".", ".."}:
+            return None
+        return path.parent.resolve() / path.name
+    except (OSError, RuntimeError):
+        return None
 
-    Returns ``None`` when no row matched. The blob is removed best-effort
-    (a missing file is not an error); the metadata row is the source of
+
+def _managed_attachment_path(
+    conn: sqlite3.Connection,
+    task_id: str,
+    stored_path: str,
+) -> Optional[tuple[Path, Path]]:
+    """Resolve a blob only when it is directly inside this task's managed dir."""
+    roots: list[Path] = []
+    try:
+        roots.append(attachments_root())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    try:
+        for row in conn.execute("PRAGMA database_list").fetchall():
+            name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+            raw_path = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+            if name != "main" or not raw_path:
+                continue
+            db_parent = Path(raw_path).expanduser().resolve().parent
+            if db_parent.parent.name == "boards":
+                roots.append(db_parent / "attachments")
+            else:
+                roots.append(db_parent / "kanban" / "attachments")
+    except (sqlite3.Error, OSError, RuntimeError):
+        pass
+
+    candidate = _absolute_attachment_candidate(stored_path)
+    if candidate is None:
+        return None
+    seen_roots: set[str] = set()
+    for raw_root in roots:
+        try:
+            root = raw_root.expanduser().resolve()
+            root_key = os.path.normcase(str(root))
+            if root_key in seen_roots:
+                continue
+            seen_roots.add(root_key)
+            task_dir = (root / task_id).resolve()
+        except (OSError, RuntimeError):
+            continue
+        # Task IDs are data too: reject separators/traversal rather than
+        # letting a malformed historic row broaden the deletion boundary.
+        if task_dir.parent != root:
+            continue
+        if candidate.parent == task_dir:
+            return candidate, task_dir
+    return None
+
+
+def _delete_unreferenced_managed_attachment_blobs(
+    conn: sqlite3.Connection,
+    attachments: Iterable[Attachment],
+) -> None:
+    """Best-effort cleanup after attachment rows commit successfully.
+
+    Only direct children of a managed per-task attachment directory are ever
+    unlinked. A path still referenced by any metadata row is preserved, as are
+    external/relative paths and missing files.
+    """
+    remaining: set[str] = set()
+    try:
+        rows = conn.execute("SELECT stored_path FROM task_attachments").fetchall()
+        for row in rows:
+            raw_path = row["stored_path"] if isinstance(row, sqlite3.Row) else row[0]
+            candidate = _absolute_attachment_candidate(str(raw_path or ""))
+            if candidate is not None:
+                remaining.add(os.path.normcase(str(candidate)))
+    except sqlite3.Error:
+        # Metadata is authoritative. If it cannot be checked, fail closed and
+        # leave blobs untouched rather than risking a shared-file deletion.
+        return
+
+    emptied_dirs: set[Path] = set()
+    for attachment in attachments:
+        managed = _managed_attachment_path(
+            conn, attachment.task_id, attachment.stored_path
+        )
+        if managed is None:
+            continue
+        candidate, task_dir = managed
+        if os.path.normcase(str(candidate)) in remaining:
+            continue
+        try:
+            if candidate.is_file() or candidate.is_symlink():
+                candidate.unlink()
+            emptied_dirs.add(task_dir)
+        except OSError:
+            pass
+    for task_dir in emptied_dirs:
+        try:
+            task_dir.rmdir()
+        except OSError:
+            pass
+
+
+def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
+    """Delete an attachment row and its managed on-disk blob.
+
+    Returns ``None`` when no row matched. An unreferenced blob directly under
+    this task's managed attachment directory is removed best-effort; external,
+    shared, or missing paths are preserved. The metadata row is the source of
     truth for whether an attachment "exists".
     """
     with write_txn(conn):
@@ -3961,12 +4067,7 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
         _append_event(
             conn, att.task_id, "attachment_removed", {"filename": att.filename}
         )
-    try:
-        p = Path(att.stored_path)
-        if p.is_file():
-            p.unlink()
-    except OSError:
-        pass
+    _delete_unreferenced_managed_attachment_blobs(conn, [att])
     return att
 
 
@@ -6435,6 +6536,7 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
     tasks must be explicitly archived first so accidental data loss requires a
     second deliberate action.
     """
+    attachments: list[Attachment] = []
     with write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?",
@@ -6442,6 +6544,7 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         ).fetchone()
         if not row or row["status"] != "archived":
             return False
+        attachments = list_attachments(conn, task_id)
         conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? OR child_id = ?",
             (task_id, task_id),
@@ -6449,9 +6552,13 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        return cur.rowcount == 1
+        deleted = cur.rowcount == 1
+    if deleted:
+        _delete_unreferenced_managed_attachment_blobs(conn, attachments)
+    return deleted
 
 
 def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -6464,7 +6571,9 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found.
     """
+    attachments: list[Attachment] = []
     with write_txn(conn):
+        attachments = list_attachments(conn, task_id)
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False
@@ -6472,7 +6581,9 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
+    _delete_unreferenced_managed_attachment_blobs(conn, attachments)
     recompute_ready(conn)
     return True
 
@@ -7182,6 +7293,11 @@ def _terminate_reclaimed_worker(
         info["terminated"] = True
         return info
     except OSError:
+        # Windows reports a missing PID as a generic OSError rather than
+        # ProcessLookupError. Re-probe before treating the worker as alive;
+        # otherwise a dead Windows worker is deferred forever and its task is
+        # never reclaimed.
+        info["terminated"] = not _pid_alive(pid)
         return info
 
     for _ in range(10):

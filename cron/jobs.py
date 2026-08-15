@@ -1615,8 +1615,14 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
     )
 
 
-def remove_job(job_id: str) -> bool:
-    """Remove a job by ID or name."""
+def remove_job(job_id: str, *, remove_output: bool = True) -> bool:
+    """Remove a job by ID or name.
+
+    ``remove_output=False`` is reserved for transactional callers that must
+    preserve execution evidence until their wider operation has committed.
+    The normal CLI/tool path keeps the historical behaviour and removes the
+    per-job output directory.
+    """
     job = resolve_job_ref(job_id)
     if not job:
         return False
@@ -1631,8 +1637,10 @@ def remove_job(job_id: str) -> bool:
             # half-applying the removal.
             job_output_dir = _job_output_dir(canonical_id)
             save_jobs(jobs)
-            # Clean up output directory to prevent orphaned dirs accumulating
-            if job_output_dir.exists():
+            # Clean up output directory to prevent orphaned dirs accumulating.
+            # Migration code can defer this destructive step so an immediate
+            # rollback never restores a job definition after losing its output.
+            if remove_output and job_output_dir.exists():
                 shutil.rmtree(job_output_dir)
             return True
     return False

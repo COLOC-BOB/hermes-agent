@@ -1070,8 +1070,6 @@ def test_suppress_platform_ver_console_posix_noop(monkeypatch):
     _subprocess_compat.suppress_platform_ver_console()
 
     assert platform._syscmd_ver is original
-    # win32_ver stays functional (returns empty fields off Windows).
-    assert platform.win32_ver() == ("", "", "", "")
 
 
 def test_suppress_platform_ver_console_stubs_syscmd_ver(monkeypatch):

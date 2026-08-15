@@ -111,14 +111,22 @@ echo "▶ pre-compiling bytecode cache"
 "$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
 
 echo "▶ launching test runner"
+
+# MSYS/Git Bash normalizes some inherited Windows variable names to uppercase,
+# while other shells preserve their native mixed case. Capture both forms
+# before ``env -i`` so Windows known-folder expansion never materializes a
+# literal ``%SystemDrive%`` tree under the repository.
+WINDOWS_SYSTEM_DRIVE="${SYSTEMDRIVE:-${SystemDrive:-}}"
+WINDOWS_PROGRAM_DATA="${PROGRAMDATA:-${ProgramData:-}}"
+
 exec env -i \
   PATH="$PATH" \
   HOME="$HOME" \
   ${USERPROFILE:+USERPROFILE="$USERPROFILE"} \
   ${HOMEDRIVE:+HOMEDRIVE="$HOMEDRIVE"} \
   ${HOMEPATH:+HOMEPATH="$HOMEPATH"} \
-  ${SystemDrive:+SystemDrive="$SystemDrive"} \
-  ${PROGRAMDATA:+PROGRAMDATA="$PROGRAMDATA"} \
+  ${WINDOWS_SYSTEM_DRIVE:+SystemDrive="$WINDOWS_SYSTEM_DRIVE"} \
+  ${WINDOWS_PROGRAM_DATA:+ProgramData="$WINDOWS_PROGRAM_DATA"} \
   TZ=UTC \
   LANG=C.UTF-8 \
   LC_ALL=C.UTF-8 \

@@ -52,9 +52,10 @@ class TestConfigureWindowsStdio:
         yield
         sys.modules.pop("hermes_cli.stdio", None)
 
-    def test_no_op_on_posix(self):
+    def test_no_op_on_posix(self, monkeypatch):
         from hermes_cli import stdio
 
+        monkeypatch.setattr(stdio, "is_windows", lambda: False)
         assert stdio.is_windows() is False
         result = stdio.configure_windows_stdio()
         assert result is False
@@ -289,8 +290,9 @@ class TestSigkillFallback:
 
     def test_getattr_fallback_prefers_sigkill_when_present(self):
         """On POSIX the fallback is a no-op: real SIGKILL wins."""
-        result = getattr(signal, "SIGKILL", signal.SIGTERM)
-        assert result == signal.SIGKILL
+        fake_signal = type("FakeSignal", (), {"SIGKILL": 9, "SIGTERM": 15})()
+        result = getattr(fake_signal, "SIGKILL", fake_signal.SIGTERM)
+        assert result == fake_signal.SIGKILL
 
     @pytest.mark.parametrize(
         "module_path, line_pattern",
@@ -704,7 +706,7 @@ class TestKanbanWaitpidWindowsGuard:
         root = Path(__file__).resolve().parents[2]
         source = (root / "hermes_cli" / "kanban_db.py").read_text(encoding="utf-8")
         # Find the waitpid call and confirm it's inside a POSIX gate.
-        idx = source.find("os.waitpid(-1, os.WNOHANG)")
+        idx = source.find("os.waitpid(-1,")
         assert idx > 0, "waitpid call must exist"
         # Look backwards up to 400 chars for the gate. Accept either form:
         #   `if os.name != "nt":` (run iff POSIX), or

@@ -428,6 +428,10 @@ class TestSkillView:
         with (
             patch("tools.skills_tool.SKILLS_DIR", tmp_path),
             patch(
+                "agent.skill_preprocessing.run_inline_shell",
+                return_value="2026-04-24",
+            ),
+            patch(
                 "agent.skill_preprocessing.load_skills_config",
                 return_value={
                     "template_vars": True,

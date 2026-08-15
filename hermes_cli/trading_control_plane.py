@@ -29,11 +29,8 @@ from hermes_constants import get_hermes_home
 
 TRADING_BOARD = "trading-research"
 PROJECTION_SCHEMA_VERSION = 2
-PROJECTION_NAME = "TradingResearchLoop"
-CONTROL_PLANE_METADATA_MARKERS = (
-    "TRADING_CONTROL_PLANE_METADATA=",
-    "TRADING_RESEARCH_LOOP_METADATA=",  # deterministic v1 compatibility
-)
+PROJECTION_NAME = "TradingControlPlane"
+CONTROL_PLANE_METADATA_MARKER = "TRADING_CONTROL_PLANE_METADATA="
 
 # Keep terminal subscriptions until the gateway notifier has ACKed every
 # event kind it can deliver.  These are the native notifier kinds; checking
@@ -49,18 +46,6 @@ NOTIFICATION_EVENT_KINDS = (
     "archived",
     "unblocked",
     "block_loop_detected",
-)
-
-DEFAULT_LANES = (
-    "microstructure",
-    "derivatives",
-    "cross_exchange",
-    "statistical_arbitrage",
-    "market_regimes",
-    "kronos_forecasting",
-    "weird_edges",
-    "academic_research",
-    "data_driven_discovery",
 )
 
 _CACHE_WRITE_LOCK = threading.RLock()
@@ -89,9 +74,8 @@ def _json_object(raw: Any) -> dict[str, Any]:
 
 def _metadata_from_body(body: Any) -> dict[str, Any]:
     for line in str(body or "").splitlines():
-        for marker in CONTROL_PLANE_METADATA_MARKERS:
-            if line.startswith(marker):
-                return _json_object(line[len(marker) :])
+        if line.startswith(CONTROL_PLANE_METADATA_MARKER):
+            return _json_object(line[len(CONTROL_PLANE_METADATA_MARKER) :])
     return {}
 
 
@@ -227,162 +211,6 @@ class TradingEvent:
             ),
         )
         return TradingEvent.from_dict(value)
-
-
-@dataclass(frozen=True)
-class WorkflowNode:
-    key: str
-    profile: str
-    lane: str
-    parents: tuple[str, ...] = ()
-    executable: bool = False
-    skills: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "key": self.key,
-            "profile": self.profile,
-            "lane": self.lane,
-            "parents": list(self.parents),
-            "executable": self.executable,
-            "skills": list(self.skills),
-        }
-
-
-def _validate_dag(nodes: Sequence[WorkflowNode]) -> None:
-    keys = {node.key for node in nodes}
-    if len(keys) != len(nodes):
-        raise ValueError("workflow node keys must be unique")
-    for node in nodes:
-        unknown = set(node.parents) - keys
-        if unknown:
-            raise ValueError(f"workflow node {node.key!r} has unknown parents: {sorted(unknown)}")
-        if node.key in node.parents:
-            raise ValueError(f"workflow node {node.key!r} cannot depend on itself")
-    visiting: set[str] = set()
-    visited: set[str] = set()
-    by_key = {node.key: node for node in nodes}
-
-    def visit(key: str) -> None:
-        if key in visiting:
-            raise ValueError("workflow graph contains a cycle")
-        if key in visited:
-            return
-        visiting.add(key)
-        for parent in by_key[key].parents:
-            visit(parent)
-        visiting.remove(key)
-        visited.add(key)
-
-    for key in sorted(keys):
-        visit(key)
-
-
-def plan_workflow_dag(
-    experiment: Mapping[str, Any],
-    *,
-    lane_configs: Optional[Mapping[str, Any]] = None,
-    policy: Any = None,
-) -> list[WorkflowNode]:
-    """Build a configurable DAG, inserting developer only for executable work.
-
-    ``lane_configs`` may define ``{lane: {nodes: [...]}}``.  Each explicit node
-    accepts ``key``, ``profile``, ``lane``, ``parents``, ``executable`` and
-    ``skills``.  Without an explicit template a small evidence DAG is built;
-    documentary work bypasses developer while executable work cannot.
-    """
-    lane = str(experiment.get("lane") or "data_driven_discovery").strip()
-    template = (lane_configs or {}).get(lane, {})
-    raw_nodes = template.get("nodes") if isinstance(template, Mapping) else None
-    nodes: list[WorkflowNode]
-    if isinstance(raw_nodes, Sequence) and not isinstance(raw_nodes, (str, bytes)):
-        nodes = []
-        for raw in raw_nodes:
-            if not isinstance(raw, Mapping):
-                raise ValueError("workflow nodes must be mappings")
-            nodes.append(
-                WorkflowNode(
-                    key=str(raw.get("key") or "").strip(),
-                    profile=str(raw.get("profile") or "").strip(),
-                    lane=str(raw.get("lane") or lane).strip(),
-                    parents=tuple(str(item) for item in raw.get("parents") or ()),
-                    executable=bool(raw.get("executable", False)),
-                    skills=tuple(str(item) for item in raw.get("skills") or ()),
-                )
-            )
-    else:
-        executable_required = bool(experiment.get("executable_required", False))
-        include_kronos = bool(
-            experiment.get("kronos_required", False) or lane == "kronos_forecasting"
-        )
-        research_parents: tuple[str, ...] = ()
-        nodes = []
-        if include_kronos:
-            nodes.append(
-                WorkflowNode(
-                    "kronos",
-                    "kronos",
-                    "kronos_forecasting",
-                    skills=("kronos-forecasting",),
-                )
-            )
-            if bool(experiment.get("kronos_first", True)):
-                research_parents = ("kronos",)
-        nodes.append(WorkflowNode("research", "researcher", lane, research_parents))
-        evidence_parent = "research"
-        if executable_required:
-            nodes.append(
-                WorkflowNode(
-                    "development",
-                    "developer",
-                    "strategy_engineering",
-                    ("research",),
-                    executable=True,
-                )
-            )
-            evidence_parent = "development"
-        if bool(experiment.get("validation_required", executable_required)):
-            nodes.append(
-                WorkflowNode("backtest", "tester", "backtesting", (evidence_parent,), executable=True)
-            )
-            evidence_parent = "backtest"
-        if bool(experiment.get("robustness_required", False)):
-            nodes.append(
-                WorkflowNode("robustness", "developer", "robustness", (evidence_parent,), executable=True)
-            )
-            evidence_parent = "robustness"
-        nodes.append(
-            WorkflowNode("review", "reviewer", "independent_review", (evidence_parent,))
-        )
-    if any(not node.key or not node.profile or not node.lane for node in nodes):
-        raise ValueError("workflow nodes require key, profile, and lane")
-    if bool(experiment.get("executable_required", False)) and not any(
-        node.profile == "developer" and node.executable for node in nodes
-    ):
-        raise ValueError("executable workflows require a developer node")
-    for node in nodes:
-        if policy is not None:
-            policy.validate_profile(node.profile)
-    _validate_dag(nodes)
-    return nodes
-
-
-def plan_concurrent_lanes(
-    experiments: Iterable[Mapping[str, Any]],
-    *,
-    lane_configs: Optional[Mapping[str, Any]] = None,
-    policy: Any = None,
-) -> dict[str, list[WorkflowNode]]:
-    """Plan independent lane DAGs without imposing a global serial chain."""
-    planned: dict[str, list[WorkflowNode]] = {}
-    for experiment in experiments:
-        lane = str(experiment.get("lane") or "data_driven_discovery")
-        if lane in planned:
-            raise ValueError(f"duplicate concurrently-active lane: {lane}")
-        planned[lane] = plan_workflow_dag(
-            experiment, lane_configs=lane_configs, policy=policy
-        )
-    return planned
 
 
 def _redacted_capability_config(value: Any) -> Any:
@@ -543,7 +371,7 @@ def _policy_indexes(policy: Any) -> dict[str, dict[str, str]]:
     return {"profiles": profiles, "events": events, "lane_profiles": lane_profiles}
 
 
-class TradingResearchLoopV2:
+class TradingControlPlaneProjection:
     """Rebuildable Kanban projection and disposable JSON cache."""
 
     def __init__(
@@ -684,8 +512,6 @@ class TradingResearchLoopV2:
                 or raw_task.get("assignee")
                 or "unassigned"
             )
-            if profile == "backtester":
-                profile = "tester"
             lane = str(
                 run_metadata.get("lane")
                 or raw_task.get("current_step_key")
@@ -819,8 +645,6 @@ class TradingResearchLoopV2:
                     or route_indexes["lane_profiles"].get(event_lane)
                     or profile
                 )
-                if event_profile == "backtester":
-                    event_profile = "tester"
                 event_timestamp = int(raw_event.get("created_at") or 0)
                 payload_artifacts = payload.get("artifacts")
                 if isinstance(payload_artifacts, Sequence) and not isinstance(
@@ -996,14 +820,7 @@ class TradingResearchLoopV2:
             _atomic_json_if_changed(self.cache_path, projection)
         return projection
 
-    def load_cache(self) -> dict[str, Any]:
-        value = json.loads(self.cache_path.read_text(encoding="utf-8"))
-        if not isinstance(value, Mapping) or value.get("schema_version") != PROJECTION_SCHEMA_VERSION:
-            raise ValueError("unsupported TradingResearchLoop projection cache")
-        return dict(value)
-
-
-def rebuild_trading_research_loop(
+def rebuild_control_plane_projection(
     conn: sqlite3.Connection,
     *,
     board: str = TRADING_BOARD,
@@ -1011,104 +828,9 @@ def rebuild_trading_research_loop(
     policy: Any = None,
     persist: bool = True,
 ) -> dict[str, Any]:
-    return TradingResearchLoopV2(
+    return TradingControlPlaneProjection(
         conn, board=board, cache_path=cache_path, policy=policy
     ).rebuild(persist=persist)
-
-
-def _validated_legacy_annotations(source: Mapping[str, Any]) -> dict[str, Any]:
-    nested = source.get("migration")
-    if isinstance(nested, Mapping) and isinstance(
-        nested.get("legacy_annotations"), Mapping
-    ):
-        source = nested["legacy_annotations"]
-    annotations: dict[str, Any] = {}
-    loop_id = source.get("loop_id")
-    if isinstance(loop_id, str) and re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", loop_id
-    ):
-        annotations["loop_id"] = loop_id
-    goal = source.get("goal")
-    if isinstance(goal, str) and goal.strip():
-        annotations["goal"] = goal[:10_000]
-
-    secret_key = re.compile(
-        r"(token|secret|password|api[_-]?key|authorization|credential)", re.I
-    )
-
-    def safe_json(value: Any, *, depth: int = 0) -> Any:
-        if depth > 8:
-            return None
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return value
-        if isinstance(value, Mapping):
-            return {
-                str(key): safe_json(item, depth=depth + 1)
-                for key, item in value.items()
-                if not secret_key.search(str(key))
-            }
-        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-            return [safe_json(item, depth=depth + 1) for item in value]
-        return None
-
-    if isinstance(source.get("scope"), Mapping):
-        annotations["scope"] = safe_json(source["scope"])
-    if isinstance(source.get("hypotheses"), Sequence) and not isinstance(
-        source.get("hypotheses"), (str, bytes)
-    ):
-        annotations["hypotheses"] = safe_json(source["hypotheses"])
-    if isinstance(source.get("limits"), Mapping):
-        limits = {
-            str(key): value
-            for key, value in source["limits"].items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        }
-        if limits:
-            annotations["limits"] = limits
-    return annotations
-
-
-def migrate_v1_state(
-    legacy_state: Mapping[str, Any], projection: Mapping[str, Any]
-) -> dict[str, Any]:
-    """Deterministically annotate a fresh v2 projection with legacy provenance.
-
-    Operational status/counters are never copied: they remain derived from
-    Kanban facts.  Only non-authoritative goal/scope/hypothesis annotations are
-    retained for audit and a content hash makes repeated migration identical.
-    Even a supplied schema-v2 cache is treated as untrusted annotation input;
-    it can never replace fresh Kanban-derived state.
-    """
-    source_version = int(legacy_state.get("schema_version") or 1)
-    if source_version not in {1, PROJECTION_SCHEMA_VERSION}:
-        raise ValueError("only TradingResearchLoop v1/v2 annotations can be migrated")
-    migrated = json.loads(_canonical_json(projection))
-    if migrated.get("schema_version") != PROJECTION_SCHEMA_VERSION:
-        raise ValueError("migration target must be a rebuilt v2 projection")
-    annotations = _validated_legacy_annotations(legacy_state)
-    migrated["migration"] = {
-        "from_schema_version": source_version,
-        "source_sha256": hashlib.sha256(_canonical_json(legacy_state).encode("utf-8")).hexdigest(),
-        "legacy_annotations": annotations,
-        "operational_state_imported": False,
-    }
-    return migrated
-
-
-def migrate_v1_cache(
-    legacy_path: Path,
-    projection: Mapping[str, Any],
-    *,
-    output_path: Optional[Path] = None,
-) -> dict[str, Any]:
-    legacy_path = Path(legacy_path)
-    legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
-    if not isinstance(legacy, Mapping):
-        raise ValueError("legacy state must contain a JSON object")
-    migrated = migrate_v1_state(legacy, projection)
-    destination = Path(output_path) if output_path is not None else default_projection_path()
-    _atomic_json_if_changed(destination, migrated)
-    return migrated
 
 
 @dataclass(frozen=True)
@@ -1543,7 +1265,7 @@ def pulse_control_plane(
     event and resulting task state from the same pulse.
     """
     resolved_policy = policy if policy is not None else _resolve_policy(config, board)
-    projection = rebuild_trading_research_loop(
+    projection = rebuild_control_plane_projection(
         conn, board=board, cache_path=cache_path, policy=resolved_policy, persist=True
     )
     subscription_results: list[dict[str, Any]] = []
@@ -1613,7 +1335,7 @@ def pulse_control_plane(
     )
     # Routing cleanup and recovery both write native facts. Rebuild once more
     # so the returned and persisted projection cannot lag the authoritative DB.
-    projection = rebuild_trading_research_loop(
+    projection = rebuild_control_plane_projection(
         conn, board=board, cache_path=cache_path, policy=resolved_policy, persist=True
     )
     return {
@@ -1624,8 +1346,3 @@ def pulse_control_plane(
         "recovery_plan": [decision.to_dict() for decision in recovery],
         "recovery_results": recovery_results,
     }
-
-
-# Short aliases used by operations code and downstream integrations.
-sync_control_plane = pulse_control_plane
-TradingResearchLoopProjection = TradingResearchLoopV2

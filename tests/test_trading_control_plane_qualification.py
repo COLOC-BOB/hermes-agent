@@ -11,7 +11,7 @@ from gateway.profile_routing import parse_profile_routes
 from hermes_cli import kanban_db as kb
 from hermes_cli import trading_control_plane_qualification as qual
 from hermes_cli.kanban_routing import load_board_policy
-from hermes_cli.trading_control_plane_ops import REPLACED_JOB_ID
+from hermes_cli.trading_control_plane_ops import CANONICAL_JOB_ID
 
 
 RUN_ID = "ARBOR-V2-QUAL-20260814T120000Z-a1b2c3d4"
@@ -69,7 +69,7 @@ def qualification_env(tmp_path, monkeypatch):
         multiplex_profiles=True,
         profile_routes=parse_profile_routes(policy.inbound_routes()),
     )
-    jobs = [{"id": REPLACED_JOB_ID, "enabled": True, "state": "scheduled"}]
+    jobs = [{"id": CANONICAL_JOB_ID, "enabled": True, "state": "scheduled"}]
 
     def capabilities(profile: str) -> dict:
         return {
@@ -1169,6 +1169,47 @@ def test_preflight_failure_creates_nothing_and_prepare_is_idempotent(qualificati
     assert reviewer_parents == 10
     assert qg_parents == 1
     assert kb.recompute_ready(conn) == 0
+
+
+def test_preflight_rejects_disabled_legacy_job_presence(qualification_env):
+    env = qualification_env
+    kwargs = _preflight_kwargs(env)
+    kwargs["jobs"] = [
+        *env["jobs"],
+        {
+            "id": "f7deac355248",
+            "name": "auto-sync-research-skills",
+            "script": "auto_sync_research_skills.py",
+            "enabled": False,
+            "state": "paused",
+        },
+    ]
+
+    check = qual.preflight(**kwargs)
+
+    assert check["ok"] is False
+    assert check["legacy_job_count"] == 1
+    assert "legacy Trading/Arbor jobs remain present" in check["failures"]
+
+
+def test_preflight_rejects_disabled_duplicate_control_job(qualification_env):
+    env = qualification_env
+    kwargs = _preflight_kwargs(env)
+    kwargs["jobs"] = [
+        *env["jobs"],
+        {
+            "id": "duplicate-control-plane",
+            "name": "Arbor Trading Control Plane",
+            "enabled": False,
+            "state": "paused",
+        },
+    ]
+
+    check = qual.preflight(**kwargs)
+
+    assert check["ok"] is False
+    assert check["control_plane_job_count"] == 2
+    assert "expected exactly one control-plane job, found 2" in check["failures"]
 
 
 @pytest.mark.parametrize(

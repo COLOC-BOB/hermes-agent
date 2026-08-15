@@ -77,20 +77,47 @@ class QualificationDesk:
         return f"arbor-v2-qualification-{self.key}.json"
 
 
-DESKS: tuple[QualificationDesk, ...] = (
-    QualificationDesk("strategy", "strategy_research", "11", "researcher", DETAIL_STAGE, "Strategy desk"),
-    QualificationDesk("mathematics", "mathematical_foundations", "12", "researcher", DETAIL_STAGE, "Mathematics desk"),
-    QualificationDesk("engineering", "strategy_engineering", "13", "developer", DETAIL_STAGE, "Engineering desk"),
-    QualificationDesk("regimes", "market_regimes", "14", "researcher", DETAIL_STAGE, "Regimes desk"),
-    QualificationDesk("edges", "weird_edges", "15", "researcher", DETAIL_STAGE, "Edges desk"),
-    QualificationDesk("backtesting", "backtesting", "16", "tester", DETAIL_STAGE, "Backtesting desk"),
-    QualificationDesk("robustness", "robustness", "17", "developer", DETAIL_STAGE, "Robustness desk"),
-    QualificationDesk("execution", "execution_watch", "68", "tester", DETAIL_STAGE, "Execution desk"),
-    QualificationDesk("forward", "forward_testing", "106", "tester", DETAIL_STAGE, "Forward-testing desk"),
-    QualificationDesk("kronos", "kronos_forecasting", "1490", "kronos", DETAIL_STAGE, "Kronos desk"),
-    QualificationDesk("reviewer", "independent_review", "1674", "reviewer", REVIEWER_STAGE, "Independent review"),
-    QualificationDesk("qg", "executive", "10", "orchestrator", QG_STAGE, "Executive qualification verdict"),
+_QUALIFICATION_DESK_SPECS = (
+    ("strategy", "strategy_research", DETAIL_STAGE, "Strategy desk"),
+    ("mathematics", "mathematical_foundations", DETAIL_STAGE, "Mathematics desk"),
+    ("engineering", "strategy_engineering", DETAIL_STAGE, "Engineering desk"),
+    ("regimes", "market_regimes", DETAIL_STAGE, "Regimes desk"),
+    ("edges", "weird_edges", DETAIL_STAGE, "Edges desk"),
+    ("backtesting", "backtesting", DETAIL_STAGE, "Backtesting desk"),
+    ("robustness", "robustness", DETAIL_STAGE, "Robustness desk"),
+    ("execution", "execution_watch", DETAIL_STAGE, "Execution desk"),
+    ("forward", "forward_testing", DETAIL_STAGE, "Forward-testing desk"),
+    ("kronos", "kronos_forecasting", DETAIL_STAGE, "Kronos desk"),
+    ("reviewer", "independent_review", REVIEWER_STAGE, "Independent review"),
+    ("qg", "executive", QG_STAGE, "Executive qualification verdict"),
 )
+
+
+def _canonical_desks() -> tuple[QualificationDesk, ...]:
+    """Resolve qualification destinations from the canonical board policy."""
+    from hermes_cli.config import DEFAULT_CONFIG
+    from hermes_cli.kanban_routing import load_board_policy
+
+    policy = load_board_policy(DEFAULT_CONFIG, BOARD)
+    desks: list[QualificationDesk] = []
+    for key, lane, stage, label in _QUALIFICATION_DESK_SPECS:
+        decision = policy.resolve_outbound(lane=lane)
+        if decision.fallback_used or not decision.thread_id or not decision.profile:
+            raise RuntimeError(f"canonical route for qualification lane {lane!r} is missing")
+        desks.append(
+            QualificationDesk(
+                key,
+                str(decision.lane or lane),
+                str(decision.thread_id),
+                str(decision.profile),
+                stage,
+                label,
+            )
+        )
+    return tuple(desks)
+
+
+DESKS = _canonical_desks()
 DESK_BY_KEY = {desk.key: desk for desk in DESKS}
 DETAIL_DESKS = tuple(desk for desk in DESKS if desk.stage == DETAIL_STAGE)
 REVIEWER_DESK = DESK_BY_KEY["reviewer"]
@@ -279,7 +306,7 @@ def _control_job(job: Mapping[str, Any]) -> bool:
 def _legacy_job(job: Mapping[str, Any]) -> bool:
     from hermes_cli import trading_control_plane_ops as ops
 
-    return bool(ops._is_legacy_watchdog(job) or ops._is_legacy_experiment(job))
+    return bool(ops._is_legacy_job(job))
 
 
 def _default_capability_resolver(profile: str) -> Mapping[str, Any]:
@@ -370,14 +397,19 @@ def preflight(
     if not dispatcher_in_gateway:
         failures.append("kanban.dispatch_in_gateway must be true")
 
-    enabled_control_jobs = [job for job in jobs if _control_job(job) and _job_enabled(job)]
-    enabled_legacy_jobs = [job for job in jobs if _legacy_job(job) and _job_enabled(job)]
-    if len(enabled_control_jobs) != 1:
+    control_jobs = [job for job in jobs if _control_job(job)]
+    enabled_control_jobs = [job for job in control_jobs if _job_enabled(job)]
+    legacy_jobs = [job for job in jobs if _legacy_job(job)]
+    if len(control_jobs) != 1:
+        failures.append(
+            f"expected exactly one control-plane job, found {len(control_jobs)}"
+        )
+    elif len(enabled_control_jobs) != 1:
         failures.append(
             f"expected exactly one enabled control-plane job, found {len(enabled_control_jobs)}"
         )
-    if enabled_legacy_jobs:
-        failures.append("legacy Trading/Arbor jobs remain enabled")
+    if legacy_jobs:
+        failures.append("legacy Trading/Arbor jobs remain present")
 
     if not getattr(policy, "enabled", False):
         failures.append("Trading board routing policy is disabled")
@@ -468,8 +500,9 @@ def preflight(
         "board": BOARD,
         "flags": flag_checks,
         "recovery_apply": recovery_apply,
+        "control_plane_job_count": len(control_jobs),
         "enabled_control_plane_job_count": len(enabled_control_jobs),
-        "enabled_legacy_job_count": len(enabled_legacy_jobs),
+        "legacy_job_count": len(legacy_jobs),
         "dispatcher_in_gateway": dispatcher_in_gateway,
         "profiles_present": profiles_present,
         "capabilities_ok": capabilities_ok,

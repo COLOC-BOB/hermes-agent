@@ -3206,11 +3206,6 @@ DEFAULT_CONFIG = {
             "max_actions": 20,
             "apply": False,
         },
-        "lanes": [
-            "microstructure", "derivatives", "cross_exchange",
-            "statistical_arbitrage", "market_regimes", "kronos_forecasting",
-            "weird_edges", "academic_research", "data_driven_discovery",
-        ],
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.
@@ -6111,18 +6106,6 @@ def validate_config_structure(config: Optional[Dict[str, Any]] = None) -> List["
                     "trading_control_plane.recovery.apply must be true or false",
                     "Set apply to a YAML boolean.",
                 ))
-        lanes = tcp.get("lanes")
-        if lanes is not None and (
-            not isinstance(lanes, list)
-            or not lanes
-            or any(not isinstance(lane, str) or not lane.strip() for lane in lanes)
-        ):
-            issues.append(ConfigIssue(
-                "error",
-                "trading_control_plane.lanes must be a non-empty list of names",
-                "Declare at least one non-empty lane string.",
-            ))
-
     # ── custom_providers must be a list, not a dict ──────────────────────
     cp = config.get("custom_providers")
     if cp is not None:

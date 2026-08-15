@@ -13,15 +13,12 @@ from hermes_cli import kanban_db as kb
 from hermes_cli.config import DEFAULT_CONFIG
 from hermes_cli.kanban_routing import load_board_policy
 from hermes_cli.trading_control_plane import (
+    _atomic_json_if_changed,
     TradingEvent,
-    TradingResearchLoopV2,
+    TradingControlPlaneProjection,
     apply_recovery_plan,
     discover_profile_capabilities,
-    migrate_v1_cache,
-    migrate_v1_state,
-    plan_concurrent_lanes,
     plan_recovery,
-    plan_workflow_dag,
     pulse_control_plane,
 )
 
@@ -152,7 +149,7 @@ def test_projection_rebuilds_from_all_kanban_facts_and_cache_is_idempotent(
     )
     board.commit()
     cache = tmp_path / "state.json"
-    loop = TradingResearchLoopV2(board, cache_path=cache, policy=_Policy())
+    loop = TradingControlPlaneProjection(board, cache_path=cache, policy=_Policy())
 
     first = loop.rebuild()
     first_mtime = cache.stat().st_mtime_ns
@@ -168,53 +165,6 @@ def test_projection_rebuilds_from_all_kanban_facts_and_cache_is_idempotent(
     assert second["events"][0]["task_id"] == "child"
     assert second["events"][0]["correlation_id"] == "corr-7"
     assert second["events"][0]["dedupe_key"].endswith(":1")
-
-
-def test_v1_migration_is_deterministic_and_does_not_import_mutable_counters():
-    legacy = {
-        "schema_version": 1,
-        "loop_id": "old",
-        "goal": "audit only",
-        "status": "researching",
-        "iteration": 999,
-        "consecutive_failures": 88,
-    }
-    projection = {
-        "schema_version": 2,
-        "projection": "TradingResearchLoop",
-        "tasks": {},
-        "revision": "facts",
-    }
-
-    first = migrate_v1_state(legacy, projection)
-    second = migrate_v1_state(legacy, projection)
-
-    assert first == second
-    assert first["revision"] == "facts"
-    assert first["migration"]["legacy_annotations"] == {
-        "loop_id": "old",
-        "goal": "audit only",
-    }
-    assert first["migration"]["operational_state_imported"] is False
-
-
-def test_configurable_dags_restore_developer_only_for_executable_work_and_kronos():
-    documentary = plan_workflow_dag({"lane": "academic_research"}, policy=_Policy())
-    executable = plan_workflow_dag(
-        {"lane": "weird_edges", "executable_required": True}, policy=_Policy()
-    )
-    kronos = plan_workflow_dag(
-        {"lane": "kronos_forecasting", "kronos_required": True}, policy=_Policy()
-    )
-
-    assert all(node.profile != "developer" for node in documentary)
-    assert any(node.profile == "developer" and node.executable for node in executable)
-    assert next(node for node in executable if node.key == "backtest").parents == ("development",)
-    assert next(node for node in kronos if node.key == "research").parents == ("kronos",)
-    concurrent = plan_concurrent_lanes(
-        ({"lane": "academic_research"}, {"lane": "kronos_forecasting"}), policy=_Policy()
-    )
-    assert set(concurrent) == {"academic_research", "kronos_forecasting"}
 
 
 def test_capability_discovery_reads_real_profile_assets_and_redacts_mcp(
@@ -350,7 +300,7 @@ def test_projection_preserves_needs_input_reason_and_planner_escalates_for_arbit
     )
     board.commit()
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     task = projection["tasks"]["human-decision"]
@@ -453,7 +403,7 @@ def test_projection_uses_delivery_metadata_for_original_source(
     )
     board.commit()
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     task = projection["tasks"]["routed"]
@@ -474,7 +424,7 @@ def test_projection_preserves_native_current_step_lane(
     )
     board.commit()
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json"
     ).rebuild(persist=False)
 
@@ -510,7 +460,7 @@ def test_historical_events_do_not_borrow_current_task_state_and_sort_ids_numeric
     )
     board.commit()
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     completed, blocked = projection["events"]
@@ -525,49 +475,16 @@ def test_historical_events_do_not_borrow_current_task_state_and_sort_ids_numeric
     assert blocked["retry_metadata"] == {}
 
 
-def test_untrusted_v2_migration_input_cannot_replace_fresh_projection():
-    fresh = {
-        "schema_version": 2,
-        "projection": "TradingResearchLoop",
-        "source_of_truth": "kanban",
-        "revision": "fresh-facts",
-        "tasks": {"real": {"status": "running"}},
-    }
-    untrusted = {
-        "schema_version": 2,
-        "source_of_truth": "cache",
-        "revision": "forged",
-        "tasks": {"forged": {}},
-        "loop_id": "legacy-safe",
-        "goal": "retain this annotation",
-        "scope": {"symbol": "BTC", "api_key": "must-not-survive"},
-    }
-
-    migrated = migrate_v1_state(untrusted, fresh)
-
-    assert migrated["revision"] == "fresh-facts"
-    assert migrated["tasks"] == fresh["tasks"]
-    assert migrated["source_of_truth"] == "kanban"
-    assert migrated["migration"]["from_schema_version"] == 2
-    assert migrated["migration"]["legacy_annotations"] == {
-        "loop_id": "legacy-safe",
-        "goal": "retain this annotation",
-        "scope": {"symbol": "BTC"},
-    }
-
-
 def test_profile_capability_discovery_rejects_path_shaped_profile_names(tmp_path: Path):
     with pytest.raises(ValueError, match="profile|Profile"):
         discover_profile_capabilities("../../foreign", profile_home=tmp_path)
 
 
 def test_atomic_projection_writes_use_unique_tempfiles_in_one_process(tmp_path: Path):
-    legacy = tmp_path / "legacy.json"
-    legacy.write_text(json.dumps({"schema_version": 1, "loop_id": "legacy"}), encoding="utf-8")
     output = tmp_path / "projection.json"
     projection = {
         "schema_version": 2,
-        "projection": "TradingResearchLoop",
+        "projection": "TradingControlPlane",
         "source_of_truth": "kanban",
         "revision": "same",
         "tasks": {},
@@ -576,13 +493,13 @@ def test_atomic_projection_writes_use_unique_tempfiles_in_one_process(tmp_path: 
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(
             pool.map(
-                lambda _index: migrate_v1_cache(legacy, projection, output_path=output),
+                lambda _index: _atomic_json_if_changed(output, projection),
                 range(8),
             )
         )
 
-    assert all(result == results[0] for result in results)
-    assert json.loads(output.read_text(encoding="utf-8")) == results[0]
+    assert any(results)
+    assert json.loads(output.read_text(encoding="utf-8")) == projection
     assert list(tmp_path.glob("*.tmp")) == []
 
 
@@ -642,7 +559,7 @@ def test_transient_recovery_applies_for_latest_run_and_replays_idempotently(
         reason="qualification transient blocker",
         kind="transient",
     )
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     decisions = plan_recovery(projection, now=200)
@@ -682,7 +599,7 @@ def test_recovery_planner_ignores_terminal_tasks_with_historical_errors(
     )
     board.commit()
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
 
@@ -700,7 +617,7 @@ def test_recovery_rejects_stale_decision_without_mutating_new_attempt(
         reason="qualification transient blocker",
         kind="transient",
     )
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     decisions = plan_recovery(projection, now=200)
@@ -749,7 +666,7 @@ def test_recovery_unblock_cas_rejects_run_started_after_precheck(
         reason="qualification transient blocker",
         kind="transient",
     )
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     decisions = plan_recovery(projection, now=200)
@@ -925,7 +842,7 @@ def test_projection_derives_profile_lane_and_executive_event_from_shared_policy(
     board.commit()
     policy = load_board_policy(DEFAULT_CONFIG, "trading-research")
 
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=policy
     ).rebuild(persist=False)
 
@@ -987,7 +904,7 @@ def test_dependency_repair_cas_preserves_link_when_new_run_starts(
         reason="waiting on archived dependency",
         kind="needs_input",
     )
-    projection = TradingResearchLoopV2(
+    projection = TradingControlPlaneProjection(
         board, cache_path=tmp_path / "state.json", policy=_Policy()
     ).rebuild(persist=False)
     [decision] = [

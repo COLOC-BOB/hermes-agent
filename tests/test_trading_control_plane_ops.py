@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import threading
 import time
@@ -59,12 +60,28 @@ def _seed_legacy_jobs() -> list[dict]:
         script="evaluate_orderbook_strategy.py",
         prompt="Execute the legacy orderbook strategy backtest and deliver to QG",
     )
+    skill_sync = _seed_job(
+        name=ops.LEGACY_SKILL_SYNC_JOB_NAME,
+        script=ops.LEGACY_SKILL_SYNC_SCRIPT,
+    )
+    health_watchdog = _seed_job(
+        name=ops.LEGACY_HEALTH_WATCHDOG_JOB_NAME,
+        script=ops.LEGACY_HEALTH_WATCHDOG_SCRIPT,
+    )
+    orderbook_monitor = _seed_job(
+        name=ops.LEGACY_ORDERBOOK_MONITOR_JOB_NAME,
+        script="monitor_orderbook_collection_daily.py",
+        prompt="Inspect BTCUSDT and ETHUSDT, then deliver a report to topic 10",
+    )
     jobs = _jobs().load_jobs()
     remap = {
-        replacement["id"]: ops.REPLACED_JOB_ID,
+        replacement["id"]: ops.CANONICAL_JOB_ID,
         legacy_pulse["id"]: ops.LEGACY_PULSE_JOB_ID,
         watchdog["id"]: ops.LEGACY_WATCHDOG_JOB_ID,
         experiment["id"]: ops.LEGACY_EXPERIMENT_JOB_ID,
+        skill_sync["id"]: ops.LEGACY_SKILL_SYNC_JOB_ID,
+        health_watchdog["id"]: ops.LEGACY_HEALTH_WATCHDOG_JOB_ID,
+        orderbook_monitor["id"]: ops.LEGACY_ORDERBOOK_MONITOR_JOB_ID,
     }
     for job in jobs:
         if job["id"] in remap:
@@ -73,25 +90,7 @@ def _seed_legacy_jobs() -> list[dict]:
     return jobs
 
 
-def _write_minimal_routing_config(home: Path) -> None:
-    config = {
-        "kanban": {
-            "routing": {
-                "boards": {
-                    "trading-research": {
-                        "enabled": True,
-                        "chat_id": "fake-chat",
-                    }
-                }
-            }
-        }
-    }
-    (home / "config.yaml").write_text(
-        yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
-    )
-
-
-def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
+def test_migration_is_idempotent_removes_legacy_conflicts(
     control_home: Path,
 ) -> None:
     canonical_routes = DEFAULT_CONFIG["kanban"]["routing"]["boards"]["trading-research"]["routes"]
@@ -133,6 +132,9 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
     initial_doc = {
         "display": {"compact": True},
         "gateway": {"profile_routes": legacy_routes},
+        "trading_control_plane": {
+            "lanes": {"strategy_research": {"profile": "researcher", "topic": "11"}}
+        },
         "trading_research": {
             "topic_by_role": {"researcher": "11", "tester": "16"},
             "audit_retention": True,
@@ -140,22 +142,7 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
     }
     initial_config = yaml.safe_dump(initial_doc, sort_keys=False).encode("utf-8")
     (control_home / "config.yaml").write_bytes(initial_config)
-    original_jobs = _seed_legacy_jobs()
-    legacy_path = control_home / ops.LEGACY_STATE_RELATIVE
-    legacy_path.parent.mkdir(parents=True)
-    legacy_path.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "loop_id": "legacy-loop",
-                "goal": "audit annotation",
-                "status": "researching",
-                "iteration": 999,
-                "consecutive_failures": 55,
-            }
-        ),
-        encoding="utf-8",
-    )
+    _seed_legacy_jobs()
 
     manifest = ops.migrate_installation(home=control_home)
     assert manifest["verification"]["ok"] is True
@@ -164,6 +151,7 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
     assert {key: config[key] for key in ops.CONTROL_FLAGS} == ops.CONTROL_FLAGS
     assert config["recovery"]["apply"] is True
     assert config["routing_policy"] == "kanban.routing.boards.trading-research"
+    assert "lanes" not in config
     board_override = raw_config["kanban"]["routing"]["boards"]["trading-research"]
     assert board_override == {"enabled": True, "chat_id": "-1004472917262"}
     remaining_routes = raw_config["gateway"]["profile_routes"]
@@ -176,14 +164,11 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
 
     migrated_jobs = _jobs().load_jobs()
     by_id = {job["id"]: job for job in migrated_jobs}
-    assert by_id[ops.REPLACED_JOB_ID]["name"] == ops.CONTROL_JOB_NAME
-    assert by_id[ops.REPLACED_JOB_ID]["enabled"] is True
-    assert by_id[ops.REPLACED_JOB_ID]["no_agent"] is True
-    assert by_id[ops.REPLACED_JOB_ID]["script"] == ops.SCRIPT_FILENAME
-    assert by_id[ops.LEGACY_PULSE_JOB_ID]["enabled"] is False
-    assert by_id[ops.LEGACY_WATCHDOG_JOB_ID]["enabled"] is False
-    assert by_id[ops.LEGACY_EXPERIMENT_JOB_ID]["enabled"] is False
-    assert next(job for job in migrated_jobs if job["name"] == ops.RESEARCH_JOB_NAME)["enabled"] is False
+    assert by_id[ops.CANONICAL_JOB_ID]["name"] == ops.CONTROL_JOB_NAME
+    assert by_id[ops.CANONICAL_JOB_ID]["enabled"] is True
+    assert by_id[ops.CANONICAL_JOB_ID]["no_agent"] is True
+    assert by_id[ops.CANONICAL_JOB_ID]["script"] == ops.SCRIPT_FILENAME
+    assert not any(ops._is_legacy_job(job) for job in migrated_jobs)
     assert next(job for job in migrated_jobs if job["name"] == "Market data watchdog")["enabled"] is True
     assert sum(
         1
@@ -193,14 +178,10 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
 
     projection_path = control_home / ops.PROJECTION_RELATIVE
     projection = json.loads(projection_path.read_text(encoding="utf-8"))
+    assert projection["projection"] == "TradingControlPlane"
     assert projection["source_of_truth"] == "kanban"
-    assert projection["migration"]["legacy_annotations"] == {
-        "loop_id": "legacy-loop",
-        "goal": "audit annotation",
-    }
-    assert projection["migration"]["operational_state_imported"] is False
-    assert "iteration" not in projection["migration"]["legacy_annotations"]
-    assert legacy_path.exists(), "the historical audit source must never be deleted"
+    assert "migration" not in projection
+    assert "rollback_command" not in manifest
 
     stable_paths = [
         control_home / "config.yaml",
@@ -219,13 +200,16 @@ def test_migration_is_idempotent_disables_only_conflicts_and_rolls_back(
     assert started["ok"] is True
     assert ops.verify_installation(home=control_home)["ok"] is True
 
-    rollback = ops.rollback_installation(home=control_home)
-    assert rollback["ok"] is True
-    assert (control_home / "config.yaml").read_bytes() == initial_config
-    assert _jobs().load_jobs() == original_jobs
-    assert not ops.installed_script_path(control_home).exists()
-    assert not projection_path.exists()
-    assert legacy_path.exists()
+    raw_config = read_raw_config()
+    raw_config["trading_control_plane"]["lanes"] = {
+        "strategy_research": {"profile": "researcher", "topic": "11"}
+    }
+    (control_home / "config.yaml").write_bytes(
+        yaml.safe_dump(raw_config, sort_keys=False).encode("utf-8")
+    )
+    verification = ops.verify_installation(home=control_home)
+    assert verification["ok"] is False
+    assert "legacy trading_control_plane.lanes mapping remains" in verification["failures"]
 
 
 def test_migration_rejects_string_safety_boolean_before_mutation(
@@ -257,6 +241,118 @@ def test_failed_first_migration_restores_absent_config_and_script(
     assert not (control_home / "config.yaml").exists()
     assert not ops.installed_script_path(control_home).exists()
     assert _jobs().load_jobs() == []
+
+
+def test_failed_migration_restores_jobs_removed_during_attempt(
+    control_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs_before = _seed_legacy_jobs()
+    sentinels: dict[str, tuple[Path, bytes]] = {}
+    for job in jobs_before:
+        payload = f"evidence:{job['id']}".encode("utf-8")
+        sentinel = control_home / "cron" / "output" / job["id"] / "sentinel.bin"
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_bytes(payload)
+        sentinels[job["id"]] = (sentinel, payload)
+    monkeypatch.setattr(
+        ops,
+        "_write_control_flags",
+        lambda: (_ for _ in ()).throw(RuntimeError("synthetic config failure")),
+    )
+
+    with pytest.raises(RuntimeError, match="synthetic config failure"):
+        ops.migrate_installation(home=control_home)
+
+    assert _jobs().load_jobs() == jobs_before
+    assert not (control_home / "config.yaml").exists()
+    assert not ops.installed_script_path(control_home).exists()
+    assert not (control_home / ops.PROJECTION_RELATIVE).exists()
+    assert all(path.read_bytes() == payload for path, payload in sentinels.values())
+
+
+def test_migration_pauses_conflicts_before_waiting(
+    control_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs_before = _seed_legacy_jobs()
+    (control_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "kanban": {
+                    "routing": {
+                        "boards": {
+                            "trading-research": {
+                                "enabled": True,
+                                "chat_id": "-1004472917262",
+                            }
+                        }
+                    }
+                }
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    observed: dict[str, object] = {}
+
+    def assert_quiesced(home: Path, job_ids, **_kwargs) -> None:
+        assert home == control_home
+        current = {job["id"]: job for job in _jobs().load_jobs()}
+        expected = set(job_ids)
+        assert expected
+        assert expected <= set(current)
+        assert all(current[job_id]["enabled"] is False for job_id in expected)
+        assert all(current[job_id]["state"] == "paused" for job_id in expected)
+        observed["job_ids"] = expected
+
+    monkeypatch.setattr(ops, "_wait_for_conflicting_cron_quiescence", assert_quiesced)
+
+    result = ops.migrate_installation(home=control_home)
+
+    assert result["verification"]["ok"] is True
+    assert observed["job_ids"]
+    assert not any(ops._is_legacy_job(job) for job in _jobs().load_jobs())
+    assert {job["id"] for job in jobs_before} >= observed["job_ids"]
+
+
+def test_quiescence_failure_restores_pre_pause_jobs(
+    control_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    jobs_before = _seed_legacy_jobs()
+    monkeypatch.setattr(
+        ops,
+        "_wait_for_conflicting_cron_quiescence",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("synthetic in-flight legacy execution")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="in-flight legacy execution"):
+        ops.migrate_installation(home=control_home)
+
+    assert _jobs().load_jobs() == jobs_before
+    assert not (control_home / "config.yaml").exists()
+    assert not ops.installed_script_path(control_home).exists()
+
+
+def test_quiescence_wait_observes_copied_in_process_job(
+    control_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cron import scheduler
+
+    legacy_id = ops.LEGACY_PULSE_JOB_ID
+    snapshots = iter((frozenset({legacy_id}), frozenset()))
+    monkeypatch.setattr(scheduler, "get_running_job_ids", lambda: next(snapshots))
+    monkeypatch.setattr(
+        ops, "_active_conflicting_cron_executions", lambda *_args, **_kwargs: set()
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(ops.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    ops._wait_for_conflicting_cron_quiescence(
+        control_home, [legacy_id], timeout_seconds=1.0
+    )
+
+    assert sleeps == [0.05]
 
 
 def test_migration_builds_kanban_projection_before_enabling_cron(
@@ -304,8 +400,27 @@ def test_real_legacy_watchdog_signature_does_not_match_data_collector() -> None:
         "script": "collect_market_data.py",
         "prompt": "Collect Spot Futures Orderbook into Parquet",
     }
+    legacy_skill_sync = {
+        "id": ops.LEGACY_SKILL_SYNC_JOB_ID,
+        "name": ops.LEGACY_SKILL_SYNC_JOB_NAME,
+        "script": ops.LEGACY_SKILL_SYNC_SCRIPT,
+    }
+    legacy_health_watchdog = {
+        "id": ops.LEGACY_HEALTH_WATCHDOG_JOB_ID,
+        "name": ops.LEGACY_HEALTH_WATCHDOG_JOB_NAME,
+        "script": ops.LEGACY_HEALTH_WATCHDOG_SCRIPT,
+    }
+    legacy_orderbook_monitor = {
+        "id": ops.LEGACY_ORDERBOOK_MONITOR_JOB_ID,
+        "name": ops.LEGACY_ORDERBOOK_MONITOR_JOB_NAME,
+        "script": "monitor_orderbook_collection_daily.py",
+    }
     assert ops._is_legacy_watchdog(real_watchdog) is True
     assert ops._is_legacy_watchdog(collector) is False
+    assert ops._is_legacy_job(legacy_skill_sync) is True
+    assert ops._is_legacy_job(legacy_health_watchdog) is True
+    assert ops._is_legacy_job(legacy_orderbook_monitor) is True
+    assert ops._is_legacy_job(collector) is False
 
 
 def test_e2e_dry_run_uses_twelve_tasks_and_no_network(control_home: Path) -> None:
@@ -367,27 +482,6 @@ def test_migration_holds_native_cron_lock_against_concurrent_writer(
     assert any(job["name"] == "concurrent unrelated collector" for job in _jobs().load_jobs())
 
 
-def test_rollback_prevalidates_all_digests_before_live_mutation(
-    control_home: Path,
-) -> None:
-    _write_minimal_routing_config(control_home)
-    _seed_legacy_jobs()
-    ops.migrate_installation(home=control_home)
-    live_paths = [
-        control_home / "config.yaml",
-        control_home / "cron" / "jobs.json",
-        ops.installed_script_path(control_home),
-        control_home / ops.PROJECTION_RELATIVE,
-    ]
-    before = {path: path.read_bytes() for path in live_paths}
-    backup = ops.migration_dir(control_home) / "config.before.yaml"
-    backup.write_bytes(backup.read_bytes() + b"\ncorrupt")
-
-    with pytest.raises(ValueError, match="digest mismatch"):
-        ops.rollback_installation(home=control_home)
-    assert all(path.read_bytes() == contents for path, contents in before.items())
-
-
 def test_pulse_fails_closed_before_opening_board_when_flags_are_unsafe(
     control_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -426,21 +520,34 @@ def test_pulse_fails_closed_when_recovery_mutations_are_disabled(
     assert not (control_home / "kanban").exists()
 
 
-def test_control_plane_config_validation_rejects_negative_bounds_and_empty_lanes() -> None:
+def test_control_plane_config_validation_rejects_negative_bounds() -> None:
     from hermes_cli.config import validate_config_structure
 
     issues = validate_config_structure(
         {
             "trading_control_plane": {
                 "recovery": {"retry_budget": -1, "apply": "yes"},
-                "lanes": [],
             }
         }
     )
     messages = "\n".join(issue.message for issue in issues)
     assert "retry_budget" in messages
     assert "recovery.apply" in messages
-    assert "non-empty list" in messages
+
+
+def test_cli_exposes_canonical_migration_without_public_rollback() -> None:
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    ops.build_parser(subparsers)
+
+    args = parser.parse_args(["trading-control-plane", "migrate"])
+    assert args.trading_control_plane_command == "migrate"
+    assert not hasattr(ops, "rollback_installation")
+    assert "rollback_installation" not in ops.__all__
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["trading-control-plane", "migrate", "--rollback"]
+        )
 
 
 def test_start_fails_closed_when_installation_is_not_verified(control_home: Path) -> None:

@@ -4,7 +4,7 @@ Arbor is the operational control plane for the `trading-research` Kanban
 board. It observes and repairs work; it does not generate strategies, place
 orders, or replace Hermes workers. Kanban tasks, runs, links, events,
 attachments, and notification subscriptions are the operational source of
-truth. `TradingResearchLoop` v2 is a disposable cockpit projection rebuilt
+truth. `TradingControlPlane` is a disposable cockpit projection rebuilt
 from those facts.
 
 ## Components and data flow
@@ -42,24 +42,19 @@ QG/CIO is summary-only. Only an explicit executive lane or event can create a
 QG subscription. Research, engineering, validation, robustness, execution,
 forward-test, Kronos, and review details remain at their specialist desks.
 
-## Workflows and capabilities
+## Tasks and capabilities
 
-Lanes are concurrent and each task graph is explicit. Documentary research
-can go directly to independent review. Executable work adds `developer`
-between a falsifiable research specification and deterministic testing, then
-may fan into robustness and review. Forecast work can begin with Kronos as a
-benchmark, feature, or negative-result provider before researcher
-interpretation; Kronos output is not promoted to a strategy by itself. There
-is no global `researcher → tester → reviewer` chain.
+The control plane does not invent a research workflow or create a fixed
+researcher-to-tester chain. Tasks, dependencies, lanes, and assignees are
+explicit Kanban facts created through the generic Hermes primitives. The
+control plane projects those facts, repairs bounded operational failures, and
+routes their events. Research-governance policy belongs to Arbor Research v2,
+not to this operational layer.
 
-Capabilities are discovered from the actual profile home: installed
-`SKILL.md` assets, resolved Hermes toolsets, configured MCP servers, and
-current MCP connection status. Secrets and MCP environment values are
-redacted. Arbor uses that inventory to assign work but never widens a
-profile's permissions. Researchers own evidence and hypotheses; developers
-own executable contracts; testers own deterministic validation; Kronos owns
-forecasts and benchmarks; reviewers own independent verdicts; Arbor owns
-dependencies, budgets, retries, routing, and executive summaries.
+Capability inspection remains available from the actual profile home:
+installed `SKILL.md` assets, resolved Hermes toolsets, configured MCP servers,
+and current MCP connection status. Secrets and MCP environment values are
+redacted, and inspection never widens a profile's permissions.
 
 ## Lifecycle and recovery
 
@@ -69,12 +64,12 @@ rebuilds the projection, synchronizes native subscriptions, and emits a bounded
 recovery plan. Retry limits and stale-heartbeat bounds come from control-plane
 configuration. A concurrent pulse exits without duplicating work.
 
-The same interprocess lock excludes migration, rollback, and a ticker pulse.
+The same interprocess lock excludes migration and a concurrent ticker pulse.
 Migration additionally holds the native re-entrant cron job lock: it installs
-and validates files/config/state, pauses the target and every conflicting job,
-then enables exactly one canonical job as its final mutation. `start` fails
+and validates files/config/state, pauses the target, removes every conflicting
+legacy job, then enables exactly one canonical job as its final mutation. `start` fails
 closed unless the installed script digest, projection, safe flags, centralized
-routing, exact cron content, and disabled conflicts all verify.
+routing, exact cron content, and absence of conflicts all verify.
 
 Recovery is deterministic and bounded: a stale heartbeat or dead worker is
 retryable only below its retry budget, otherwise blocked; iteration-budget
@@ -135,19 +130,22 @@ Repository defaults remain opt-in (`control_plane_enabled: false` and
 boolean is rejected before any live file or cron mutation.
 
 The migration updates job `721b30f0e95f` in place when present, or creates one
-canonical job otherwise. It keeps `c8970ec07b55` disabled, disables `Arbor
-Crypto Strategy Research`, disables the legacy orchestrator watchdog, and
-pauses the legacy `09d52ea33e4a` / `evaluate_orderbook_strategy` experiment.
-Spot, Futures, and Orderbook data collectors remain untouched. `start` and
-`restart` also enforce exactly one enabled control-plane job.
+canonical job otherwise. After taking its audit snapshot, it removes the
+legacy Arbor pulse, `Arbor Crypto Strategy Research`, the old orchestrator
+watchdog, the `09d52ea33e4a` / `evaluate_orderbook_strategy` experiment, and
+the `f7deac355248` / `auto-sync-research-skills` scheduler, plus the
+`f4b2abd765f3` / `kanban_health_watchdog.py` duplicate recovery dispatcher and
+the `e60c492d3039` / `monitor_orderbook_collection_daily` prescriptive
+orderbook campaign. Passive data collectors are outside the legacy-job
+matcher; the retained Futures refresh and external Orderbook collector remain
+untouched. Verification fails if any enumerated legacy job remains, even
+disabled. `start` and `restart` also enforce exactly one enabled control-plane
+job.
 
 ## State migration
 
-Migration first rebuilds v2 from the live Kanban board. If
-`loops/trl-hermes-cockpit-20260729/state.json` exists, only its non-operational
-annotations (goal, scope, hypotheses, and limits) are retained with a source
-digest. Iteration, status, retry, and failure counters are never imported. The
-legacy file is retained as audit history.
+Migration rebuilds the projection exclusively from the live Kanban board. It
+does not import annotations, counters, or status from a legacy loop file.
 
 Each file replacement is atomic. Cron mutations use the native `cron.jobs`
 APIs and locks. Before the first mutation, backups and a manifest are written
@@ -155,16 +153,10 @@ under `HERMES_HOME/migrations/trading-control-plane-v2/`. Re-running migration
 converges without rewriting already identical config, script, cron, or
 projection state. Backup files are owner-only on POSIX; on Windows migration
 removes inherited ACLs and grants full access only to the current identity,
-failing closed if that protection cannot be established. Rollback validates
-the manifest and every backup digest before touching live state, restores cron
-jobs last, and never deletes the legacy audit history.
-
-Rollback restores the pre-migration config, cron jobs, installed script, and
-prior v2 projection. It does not delete the legacy audit file:
-
-```powershell
-hermes trading-control-plane migrate --rollback
-```
+failing closed if that protection cannot be established. These first-run
+backups are audit evidence, not an executable pre-v2 rollback path. If the
+current migration attempt fails, its in-memory pre-attempt config, cron,
+script, and projection snapshots are restored before the error is re-raised.
 
 ## Runbook
 

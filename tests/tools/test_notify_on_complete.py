@@ -146,22 +146,11 @@ class TestCompletionQueue:
         s.process.pid = 4242
         registry._running[s.id] = s
 
-        class FakeProcess:
-            def __init__(self, pid):
-                self.pid = pid
-
-            def children(self, recursive=False):
-                return []
-
-            def terminate(self):
-                pass
-
-        import psutil as _psutil
-
-        with patch.object(_psutil, "Process", side_effect=lambda pid: FakeProcess(pid)), \
+        with patch.object(registry, "_terminate_host_pid") as terminate, \
              patch.object(registry, "_write_checkpoint"):
             result = registry.kill_process(s.id)
 
+        terminate.assert_called_once_with(4242, s.host_start_time)
         assert result["status"] == "killed"
         assert result["completion_reason"] == "killed"
         assert result["termination_source"] == "process.kill"

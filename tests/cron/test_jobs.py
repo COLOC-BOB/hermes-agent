@@ -282,6 +282,18 @@ class TestJobCRUD:
         assert remove_job(job["id"]) is True
         assert get_job(job["id"]) is None
 
+    def test_remove_job_can_preserve_output_for_transactional_caller(self, tmp_cron_dir):
+        job = create_job(prompt="Migration evidence", schedule="30m")
+        output_dir = tmp_cron_dir / "cron" / "output" / job["id"]
+        output_dir.mkdir(parents=True)
+        sentinel = output_dir / "sentinel.txt"
+        sentinel.write_bytes(b"preserve byte-for-byte")
+
+        assert remove_job(job["id"], remove_output=False) is True
+
+        assert get_job(job["id"]) is None
+        assert sentinel.read_bytes() == b"preserve byte-for-byte"
+
     def test_remove_job_rejects_unsafe_legacy_id_before_output_cleanup(self, tmp_cron_dir):
         """Legacy unsafe IDs left over from before the create-time guard
         must fail closed without half-applying the removal."""

@@ -1504,6 +1504,12 @@ def test_delete_archived_task_removes_related_rows(kanban_home):
         parent = kb.create_task(conn, title="parent")
         tid = kb.create_task(conn, title="child", parents=[parent], assignee="worker")
         kb.add_comment(conn, tid, "user", "cleanup me")
+        kb.add_attachment(
+            conn,
+            tid,
+            filename="cleanup.txt",
+            stored_path="/managed/attachments/cleanup.txt",
+        )
         kb.claim_task(conn, tid)
         kb.complete_task(conn, tid, result="done")
         assert kb.archive_task(conn, tid)
@@ -1520,6 +1526,7 @@ def test_delete_archived_task_removes_related_rows(kanban_home):
         assert conn.execute("SELECT COUNT(*) FROM task_comments WHERE task_id = ?", (tid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM task_attachments WHERE task_id = ?", (tid,)).fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = ?", (tid,)).fetchone()[0] == 0
 
 
@@ -1567,11 +1574,79 @@ def test_delete_task_removes_task_and_cascades(kanban_home):
         t = kb.create_task(conn, title="to-delete", assignee="alice")
         kb.add_comment(conn, t, "user", "comment")
         kb.add_comment(conn, t, "user", "another")
+        kb.add_attachment(
+            conn,
+            t,
+            filename="cleanup.txt",
+            stored_path="/managed/attachments/cleanup.txt",
+        )
         assert kb.delete_task(conn, t)
         assert kb.get_task(conn, t) is None
         assert len(kb.list_comments(conn, t)) == 0
         assert len(kb.list_events(conn, t)) == 0
         assert len(kb.list_runs(conn, t)) == 0
+        assert len(kb.list_attachments(conn, t)) == 0
+
+
+@pytest.mark.parametrize("archive_first", [False, True], ids=["hard-delete", "archived-delete"])
+def test_task_deletion_cleans_only_unreferenced_managed_attachment_blobs(
+    kanban_home, archive_first
+):
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="blob-owner")
+        other_task_id = kb.create_task(conn, title="shared-reference")
+
+        unique_id = kb.store_attachment_bytes(
+            conn, task_id, "unique.bin", b"unique managed bytes"
+        )
+        unique_path = Path(kb.get_attachment(conn, unique_id).stored_path)
+
+        task_dir = kb.task_attachments_dir(task_id)
+        shared_path = task_dir / "shared.bin"
+        shared_path.write_bytes(b"shared managed bytes")
+        kb.add_attachment(
+            conn,
+            task_id,
+            filename=shared_path.name,
+            stored_path=str(shared_path.resolve()),
+        )
+        kb.add_attachment(
+            conn,
+            other_task_id,
+            filename=shared_path.name,
+            stored_path=str(shared_path.resolve()),
+        )
+
+        external_path = kanban_home / "external-sentinel.bin"
+        external_path.write_bytes(b"outside managed attachment root")
+        kb.add_attachment(
+            conn,
+            task_id,
+            filename=external_path.name,
+            stored_path=str(external_path.resolve()),
+        )
+        missing_path = task_dir / "already-missing.bin"
+        kb.add_attachment(
+            conn,
+            task_id,
+            filename=missing_path.name,
+            stored_path=str(missing_path.resolve()),
+        )
+
+        if archive_first:
+            assert kb.archive_task(conn, task_id)
+            assert kb.delete_archived_task(conn, task_id)
+        else:
+            assert kb.delete_task(conn, task_id)
+
+        assert kb.get_task(conn, task_id) is None
+        assert not unique_path.exists()
+        assert shared_path.read_bytes() == b"shared managed bytes"
+        assert external_path.read_bytes() == b"outside managed attachment root"
+        assert not missing_path.exists()
+        remaining = kb.list_attachments(conn, other_task_id)
+        assert len(remaining) == 1
+        assert Path(remaining[0].stored_path) == shared_path.resolve()
 
 
 def test_delete_task_returns_false_for_missing_task(kanban_home):
@@ -2159,7 +2234,7 @@ def test_worktree_workspace_repo_root_anchor_materializes_linked_worktree(kanban
         capture_output=True,
         text=True,
     ).stdout
-    assert f"worktree {expected}" in listed
+    assert f"worktree {expected.as_posix()}" in listed
     assert f"branch refs/heads/wt/{t}" in listed
 
 
@@ -2243,7 +2318,7 @@ def test_worktree_workspace_explicit_target_materializes_linked_worktree(kanban_
         capture_output=True,
         text=True,
     ).stdout
-    assert f"worktree {target}" in listed
+    assert f"worktree {target.as_posix()}" in listed
     assert f"branch refs/heads/{branch}" in listed
 
 
@@ -2282,7 +2357,7 @@ def test_dispatch_worktree_task_persists_materialized_workspace_and_branch(kanba
         capture_output=True,
         text=True,
     ).stdout
-    assert f"worktree {expected}" in listed
+    assert f"worktree {expected.as_posix()}" in listed
     assert f"branch refs/heads/wt/{tid}" in listed
 
 
@@ -2341,8 +2416,8 @@ def test_dispatch_worktree_task_rerun_reuses_existing_linked_worktree_and_branch
         capture_output=True,
         text=True,
     ).stdout
-    assert listed.count(f"worktree {expected}\n") == 1
-    assert f"worktree {expected}/.worktrees/{tid}" not in listed
+    assert listed.count(f"worktree {expected.as_posix()}\n") == 1
+    assert f"worktree {expected.as_posix()}/.worktrees/{tid}" not in listed
     assert f"branch refs/heads/{actual_branch}" in listed
 
 
@@ -3472,6 +3547,7 @@ def test_resolve_hermes_argv_prefers_path_shim(monkeypatch):
 
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/local/bin/hermes")
+    monkeypatch.setattr(kb, "_safe_which_no_cwd", lambda name: "/usr/local/bin/hermes")
     argv = kb._resolve_hermes_argv()
     assert argv == ["/usr/local/bin/hermes"]
 
@@ -3525,7 +3601,7 @@ def test_resolve_hermes_argv_hermes_bin_bare_name_uses_path(monkeypatch, tmp_pat
     cwd_hermes = tmp_path / "hermes"
     cwd_hermes.write_text("wrong\n", encoding="utf-8")
     cwd_hermes.chmod(cwd_hermes.stat().st_mode | stat.S_IXUSR)
-    path_hermes = tmp_path / "bin" / "hermes"
+    path_hermes = tmp_path / "bin" / ("hermes.EXE" if kb._IS_WINDOWS else "hermes")
     path_hermes.parent.mkdir()
     path_hermes.write_text("right\n", encoding="utf-8")
     path_hermes.chmod(path_hermes.stat().st_mode | stat.S_IXUSR)
@@ -3591,6 +3667,7 @@ def test_resolve_hermes_argv_falls_back_to_module_form_when_no_path_shim(monkeyp
 
     monkeypatch.delenv("HERMES_BIN", raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setattr(kb, "_safe_which_no_cwd", lambda name: None)
     argv = kb._resolve_hermes_argv()
     assert argv == [sys.executable, "-m", "hermes_cli.main"]
 
@@ -3612,7 +3689,8 @@ def test_resolve_hermes_argv_module_actually_runs():
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("HERMES_BIN", None)
         with mock.patch.object(shutil, "which", return_value=None):
-            argv = kb._resolve_hermes_argv()
+            with mock.patch.object(kb, "_safe_which_no_cwd", return_value=None):
+                argv = kb._resolve_hermes_argv()
     r = subprocess.run(argv + ["--version"], capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "
@@ -4803,9 +4881,10 @@ def test_reap_worker_zombies_returns_count():
             return p, 0
         return 0, 0
 
-    with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
-        with patch("hermes_cli.kanban_db._record_worker_exit"):
-            pids = kb.reap_worker_zombies()
+    with patch("hermes_cli.kanban_db.os.name", "posix"):
+        with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
+            with patch("hermes_cli.kanban_db._record_worker_exit"):
+                pids = kb.reap_worker_zombies()
     assert pids == [12345, 67890, 11111]
 
 
@@ -4824,8 +4903,9 @@ def test_reap_worker_zombies_noop_no_children():
     """reap_worker_zombies() returns 0 without error when there are no children."""
     from unittest.mock import patch
 
-    with patch("hermes_cli.kanban_db.os.waitpid", side_effect=ChildProcessError):
-        result = kb.reap_worker_zombies()
+    with patch("hermes_cli.kanban_db.os.name", "posix"):
+        with patch("hermes_cli.kanban_db.os.waitpid", side_effect=ChildProcessError):
+            result = kb.reap_worker_zombies()
     assert result == []
 
 
@@ -4842,12 +4922,13 @@ def test_reap_worker_zombies_records_exit_status():
             return 12345, 0
         return 0, 0
 
-    with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
-        with patch(
-            "hermes_cli.kanban_db._record_worker_exit",
-            side_effect=lambda p, s: calls.append((p, s)),
-        ):
-            kb.reap_worker_zombies()
+    with patch("hermes_cli.kanban_db.os.name", "posix"):
+        with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
+            with patch(
+                "hermes_cli.kanban_db._record_worker_exit",
+                side_effect=lambda p, s: calls.append((p, s)),
+            ):
+                kb.reap_worker_zombies()
 
     assert calls == [(12345, 0)]
 
@@ -4856,8 +4937,9 @@ def test_reap_worker_zombies_handles_waitpid_os_error():
     """reap_worker_zombies() does not propagate generic OSError from os.waitpid."""
     from unittest.mock import patch
 
-    with patch("hermes_cli.kanban_db.os.waitpid", side_effect=OSError("test error")):
-        result = kb.reap_worker_zombies()
+    with patch("hermes_cli.kanban_db.os.name", "posix"):
+        with patch("hermes_cli.kanban_db.os.waitpid", side_effect=OSError("test error")):
+            result = kb.reap_worker_zombies()
     assert result == []
 
 
@@ -4873,16 +4955,17 @@ def test_zombie_reaper_runs_despite_board_connect_failure():
             return [12345, 67890][call_count[0] - 1], 0
         return 0, 0
 
-    with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
-        with patch("hermes_cli.kanban_db._record_worker_exit"):
-            # Simulate a board tick failure before reaping
-            try:
-                raise sqlite3.OperationalError("disk I/O error")
-            except sqlite3.OperationalError:
-                pass
+    with patch("hermes_cli.kanban_db.os.name", "posix"):
+        with patch("hermes_cli.kanban_db.os.waitpid", side_effect=fake_waitpid):
+            with patch("hermes_cli.kanban_db._record_worker_exit"):
+                # Simulate a board tick failure before reaping
+                try:
+                    raise sqlite3.OperationalError("disk I/O error")
+                except sqlite3.OperationalError:
+                    pass
 
-            # Reaper still runs independently
-            pids = kb.reap_worker_zombies()
+                # Reaper still runs independently
+                pids = kb.reap_worker_zombies()
 
     assert pids == [12345, 67890]
 
@@ -4908,11 +4991,12 @@ def test_zombie_reaper_survives_all_boards_failing():
     # 5 ticks, 2 zombies per tick = 10 total
     for tick in range(5):
         pids = [tick * 100 + 1, tick * 100 + 2]
-        with patch(
-            "hermes_cli.kanban_db.os.waitpid", side_effect=make_fake_waitpid(pids)
-        ):
-            with patch("hermes_cli.kanban_db._record_worker_exit"):
-                pids = kb.reap_worker_zombies()
+        with patch("hermes_cli.kanban_db.os.name", "posix"):
+            with patch(
+                "hermes_cli.kanban_db.os.waitpid", side_effect=make_fake_waitpid(pids)
+            ):
+                with patch("hermes_cli.kanban_db._record_worker_exit"):
+                    pids = kb.reap_worker_zombies()
         total_reaped += len(pids)
 
     assert total_reaped == 10

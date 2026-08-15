@@ -185,7 +185,13 @@ class TestCreateProfile:
             for line in content.splitlines()
         )
         mode = stat.S_IMODE(env_path.stat().st_mode)
-        assert mode == 0o600
+        if os.name != "nt":
+            assert mode == 0o600
+        else:
+            # Windows has no POSIX owner/group/other mode semantics; chmod
+            # preserves a writable regular file and ACL hardening is tested
+            # through the Windows-specific security helpers.
+            assert env_path.is_file() and os.access(env_path, os.R_OK | os.W_OK)
 
     def test_seeded_env_does_not_clobber_cloned_env(self, profile_env):
         tmp_path = profile_env
@@ -525,7 +531,12 @@ class TestBackfillProfileEnvs:
         assert sorted(backfilled) == ["old1", "old2"]
         for p in (p1, p2):
             assert (p / ".env").read_text() == "OPENROUTER_API_KEY=root-key\n"
-            assert stat.S_IMODE((p / ".env").stat().st_mode) == 0o600
+            if os.name != "nt":
+                assert stat.S_IMODE((p / ".env").stat().st_mode) == 0o600
+            else:
+                assert (p / ".env").is_file() and os.access(
+                    p / ".env", os.R_OK | os.W_OK
+                )
 
     def test_never_overwrites_existing_profile_env(self, profile_env):
         tmp_path = profile_env
@@ -1436,12 +1447,15 @@ class TestExportImport:
         # following and crashing.
         broken_dir = default_dir / "skills" / "with-broken-links"
         broken_dir.mkdir(parents=True)
-        (broken_dir / "broken_link").symlink_to("/nonexistent/path")
-        # Valid symlink for comparison
-        (broken_dir / "valid_target.txt").write_text("real data")
-        (broken_dir / "valid_link").symlink_to(
-            broken_dir / "valid_target.txt"
-        )
+        try:
+            (broken_dir / "broken_link").symlink_to("/nonexistent/path")
+            # Valid symlink for comparison
+            (broken_dir / "valid_target.txt").write_text("real data")
+            (broken_dir / "valid_link").symlink_to(
+                broken_dir / "valid_target.txt"
+            )
+        except OSError:
+            pytest.skip("Symlink creation is not available to this Windows user")
 
         output = tmp_path / "export" / "default.tar.gz"
         output.parent.mkdir(parents=True, exist_ok=True)

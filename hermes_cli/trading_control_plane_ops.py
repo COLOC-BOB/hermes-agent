@@ -9,14 +9,15 @@ cockpit is a disposable projection rebuilt by ``trading_control_plane``.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
@@ -26,16 +27,25 @@ from hermes_constants import get_hermes_home
 
 BOARD = "trading-research"
 CONTROL_JOB_NAME = "Arbor Trading Control Plane"
-REPLACED_JOB_ID = "721b30f0e95f"
+CANONICAL_JOB_ID = "721b30f0e95f"
 LEGACY_PULSE_JOB_ID = "c8970ec07b55"
 RESEARCH_JOB_NAME = "Arbor Crypto Strategy Research"
 LEGACY_WATCHDOG_JOB_ID = "8caa93f01884"
 LEGACY_EXPERIMENT_JOB_ID = "09d52ea33e4a"
 LEGACY_EXPERIMENT_JOB_NAME = "evaluate_orderbook_strategy"
+LEGACY_SKILL_SYNC_JOB_ID = "f7deac355248"
+LEGACY_SKILL_SYNC_JOB_NAME = "auto-sync-research-skills"
+LEGACY_SKILL_SYNC_SCRIPT = "auto_sync_research_skills.py"
+LEGACY_HEALTH_WATCHDOG_JOB_ID = "f4b2abd765f3"
+LEGACY_HEALTH_WATCHDOG_JOB_NAME = "Kanban health watchdog"
+LEGACY_HEALTH_WATCHDOG_SCRIPT = "kanban_health_watchdog.py"
+LEGACY_ORDERBOOK_MONITOR_JOB_ID = "e60c492d3039"
+LEGACY_ORDERBOOK_MONITOR_JOB_NAME = "monitor_orderbook_collection_daily"
 SCRIPT_FILENAME = "arbor_trading_control_plane.py"
 MIGRATION_NAME = "trading-control-plane-v2"
+MIGRATION_SCHEMA_VERSION = 2
 DEFAULT_SCHEDULE = "every 5m"
-LEGACY_STATE_RELATIVE = Path("loops") / "trl-hermes-cockpit-20260729" / "state.json"
+CRON_QUIESCE_TIMEOUT_SECONDS = 30.0
 PROJECTION_RELATIVE = Path("loops") / BOARD / "control-plane-v2" / "state.json"
 CONTROL_FLAGS = {
     "control_plane_enabled": True,
@@ -147,7 +157,7 @@ def migration_dir(home: Optional[Path] = None) -> Path:
 
 
 def _is_control_job(job: Mapping[str, Any]) -> bool:
-    return job.get("id") == REPLACED_JOB_ID or str(job.get("name") or "").casefold() == CONTROL_JOB_NAME.casefold()
+    return job.get("id") == CANONICAL_JOB_ID or str(job.get("name") or "").casefold() == CONTROL_JOB_NAME.casefold()
 
 
 def _is_legacy_watchdog(job: Mapping[str, Any]) -> bool:
@@ -179,6 +189,26 @@ def _is_legacy_experiment(job: Mapping[str, Any]) -> bool:
     return (
         str(job.get("id") or "") == LEGACY_EXPERIMENT_JOB_ID
         or str(job.get("name") or "").casefold() == LEGACY_EXPERIMENT_JOB_NAME.casefold()
+    )
+
+
+def _is_legacy_job(job: Mapping[str, Any]) -> bool:
+    job_id = str(job.get("id") or "")
+    name = str(job.get("name") or "").casefold()
+    script = str(job.get("script") or "").casefold()
+    return bool(
+        job_id == LEGACY_PULSE_JOB_ID
+        or name == RESEARCH_JOB_NAME.casefold()
+        or _is_legacy_watchdog(job)
+        or _is_legacy_experiment(job)
+        or job_id == LEGACY_SKILL_SYNC_JOB_ID
+        or name == LEGACY_SKILL_SYNC_JOB_NAME.casefold()
+        or script.endswith(LEGACY_SKILL_SYNC_SCRIPT)
+        or job_id == LEGACY_HEALTH_WATCHDOG_JOB_ID
+        or name == LEGACY_HEALTH_WATCHDOG_JOB_NAME.casefold()
+        or script.endswith(LEGACY_HEALTH_WATCHDOG_SCRIPT)
+        or job_id == LEGACY_ORDERBOOK_MONITOR_JOB_ID
+        or name == LEGACY_ORDERBOOK_MONITOR_JOB_NAME.casefold()
     )
 
 
@@ -255,7 +285,7 @@ def _job_converged(
 
 
 def _select_control_job(jobs: Sequence[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
-    by_id = next((job for job in jobs if job.get("id") == REPLACED_JOB_ID), None)
+    by_id = next((job for job in jobs if job.get("id") == CANONICAL_JOB_ID), None)
     if by_id is not None:
         return by_id
     named = sorted(
@@ -305,35 +335,22 @@ def _snapshot_installation(home: Path, jobs: Sequence[Mapping[str, Any]], script
 
 
 def _migrate_projection(home: Path) -> dict[str, Any]:
-    """Rebuild v2 from Kanban and retain only non-operational v1 annotations."""
+    """Rebuild the disposable projection exclusively from canonical Kanban facts."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.trading_control_plane import (
-        migrate_v1_cache,
-        rebuild_trading_research_loop,
-    )
+    from hermes_cli.trading_control_plane import rebuild_control_plane_projection
 
     destination = home / PROJECTION_RELATIVE
     conn = kb.connect(board=BOARD)
     try:
-        projection = rebuild_trading_research_loop(conn, cache_path=destination)
+        projection = rebuild_control_plane_projection(conn, cache_path=destination)
     finally:
         conn.close()
-    legacy_path = home / LEGACY_STATE_RELATIVE
-    legacy_migrated = False
-    if legacy_path.exists():
-        projection = migrate_v1_cache(legacy_path, projection, output_path=destination)
-        legacy_migrated = True
     if projection.get("source_of_truth") != "kanban" or projection.get("schema_version") != 2:
-        raise RuntimeError("rebuilt TradingResearchLoop projection is not Kanban-sourced v2")
+        raise RuntimeError("rebuilt TradingControlPlane projection is not Kanban-sourced v2")
     return {
         "path": str(destination),
         "source_of_truth": projection.get("source_of_truth"),
         "revision": projection.get("revision"),
-        "legacy_annotations_migrated": legacy_migrated,
-        "operational_state_imported": bool(
-            isinstance(projection.get("migration"), Mapping)
-            and projection["migration"].get("operational_state_imported")
-        ),
     }
 
 
@@ -426,6 +443,10 @@ def _write_control_flags() -> bool:
     if not isinstance(section, dict):
         section = {}
         config["trading_control_plane"] = section
+    # ``lanes`` was the v1 control-plane routing table.  The canonical v2
+    # table lives under kanban.routing.boards.trading-research, so retaining
+    # this key would leave a second, stale interpretation in the live config.
+    section.pop("lanes", None)
     section.update(CONTROL_FLAGS)
     recovery = section.get("recovery")
     if not isinstance(recovery, dict):
@@ -472,25 +493,183 @@ def _disable_job(job: Mapping[str, Any], reason: str) -> bool:
 
 def _conflict_reason(job: Mapping[str, Any], *, target_id: Optional[str]) -> Optional[str]:
     job_id = str(job.get("id") or "")
-    name = str(job.get("name") or "")
     if job_id == target_id:
         return "control plane quiesced during v2 migration"
     if _is_control_job(job):
-        return "duplicate Trading control plane disabled by v2 migration"
+        return "duplicate Trading control plane removed by canonical migration"
     if job_id == LEGACY_PULSE_JOB_ID:
-        return "legacy Arbor pulse remains disabled after v2 migration"
-    if name.casefold() == RESEARCH_JOB_NAME.casefold():
-        return "strategy research generation is disabled during control-plane validation"
+        return "legacy Arbor pulse removed by canonical migration"
+    if str(job.get("name") or "").casefold() == RESEARCH_JOB_NAME.casefold():
+        return "legacy strategy research scheduler removed by canonical migration"
     if _is_legacy_experiment(job):
-        return "legacy orderbook strategy experiment disabled during validation"
+        return "legacy orderbook strategy experiment removed by canonical migration"
     if _is_legacy_watchdog(job):
-        return "legacy TradingResearchLoop watchdog replaced by v2 pulse"
+        return "legacy Trading watchdog removed by canonical migration"
+    if (
+        job_id == LEGACY_SKILL_SYNC_JOB_ID
+        or str(job.get("name") or "").casefold() == LEGACY_SKILL_SYNC_JOB_NAME.casefold()
+        or str(job.get("script") or "").casefold().endswith(LEGACY_SKILL_SYNC_SCRIPT)
+    ):
+        return "legacy research-skill synchronizer removed by canonical migration"
+    if (
+        job_id == LEGACY_HEALTH_WATCHDOG_JOB_ID
+        or str(job.get("name") or "").casefold()
+        == LEGACY_HEALTH_WATCHDOG_JOB_NAME.casefold()
+        or str(job.get("script") or "").casefold().endswith(
+            LEGACY_HEALTH_WATCHDOG_SCRIPT
+        )
+    ):
+        return "legacy Kanban recovery dispatcher removed by canonical migration"
+    if (
+        job_id == LEGACY_ORDERBOOK_MONITOR_JOB_ID
+        or str(job.get("name") or "").casefold()
+        == LEGACY_ORDERBOOK_MONITOR_JOB_NAME.casefold()
+    ):
+        return "legacy prescriptive orderbook monitoring campaign removed by canonical migration"
     return None
 
 
+def _quiesce_cron_conflicts(jobs: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Atomically pause every cron definition the migration will replace.
+
+    The caller holds ``cron.jobs._jobs_lock`` and retains its own untouched
+    pre-quiescence snapshot for rollback. Pausing before waiting closes the
+    external-provider claim race; the scheduler tick lock closes the built-in
+    due-list snapshot race.
+    """
+    from cron.jobs import save_jobs
+    from hermes_time import now as hermes_now
+
+    prepared = copy.deepcopy(list(jobs))
+    target = _select_control_job(prepared)
+    target_id = str(target["id"]) if target is not None else None
+    conflict_ids: list[str] = []
+    changed = False
+    paused_at = hermes_now().isoformat()
+    for job in prepared:
+        reason = _conflict_reason(job, target_id=target_id)
+        if not reason:
+            continue
+        job_id = str(job.get("id") or "")
+        if not job_id:
+            raise RuntimeError("cannot quiesce a conflicting cron job without an id")
+        conflict_ids.append(job_id)
+        desired_reason = "temporarily quiesced for canonical Trading control-plane migration"
+        if (
+            job.get("enabled") is not False
+            or job.get("state") != "paused"
+            or job.get("paused_reason") != desired_reason
+        ):
+            job["enabled"] = False
+            job["state"] = "paused"
+            job["paused_at"] = paused_at
+            job["paused_reason"] = desired_reason
+            changed = True
+    if changed:
+        save_jobs(prepared)
+    return conflict_ids
+
+
+def _execution_owner_is_live(pid: int, process_started_at: Optional[int]) -> bool:
+    """Fail-safe owner liveness check for a durable cron execution row."""
+    try:
+        from gateway.status import _pid_exists, get_process_start_time
+
+        if not _pid_exists(int(pid)):
+            return False
+        if process_started_at is None:
+            return True
+        current = get_process_start_time(int(pid))
+        return current is not None and int(current) == int(process_started_at)
+    except Exception:
+        return True
+
+
+def _active_conflicting_cron_executions(home: Path, job_ids: Sequence[str]) -> set[str]:
+    """Return live claimed/running conflicts and retire provably stale rows."""
+    clean_ids = sorted({str(job_id) for job_id in job_ids if str(job_id)})
+    db_path = Path(home) / "cron" / "executions.db"
+    if not clean_ids or not db_path.exists():
+        return set()
+    placeholders = ",".join("?" for _ in clean_ids)
+    try:
+        conn = sqlite3.connect(db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='executions'"
+            ).fetchone()
+            if table is None:
+                return set()
+            rows = conn.execute(
+                f"SELECT id, job_id, pid, process_started_at FROM executions "
+                f"WHERE status IN ('claimed','running') AND job_id IN ({placeholders})",
+                clean_ids,
+            ).fetchall()
+            active: set[str] = set()
+            stale_ids: list[str] = []
+            for row in rows:
+                if _execution_owner_is_live(int(row["pid"]), row["process_started_at"]):
+                    active.add(str(row["job_id"]))
+                else:
+                    stale_ids.append(str(row["id"]))
+            if stale_ids:
+                from hermes_time import now as hermes_now
+
+                finished_at = hermes_now().isoformat()
+                conn.executemany(
+                    "UPDATE executions SET status='unknown', finished_at=?, error=? "
+                    "WHERE id=? AND status IN ('claimed','running')",
+                    [
+                        (
+                            finished_at,
+                            "Canonical migration proved the execution owner exited before a durable terminal state.",
+                            execution_id,
+                        )
+                        for execution_id in stale_ids
+                    ],
+                )
+                conn.commit()
+            return active
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"cannot verify cron execution quiescence: {exc}") from exc
+
+
+def _wait_for_conflicting_cron_quiescence(
+    home: Path,
+    job_ids: Sequence[str],
+    *,
+    timeout_seconds: float = CRON_QUIESCE_TIMEOUT_SECONDS,
+) -> None:
+    """Wait until no copied, queued, claimed, or running conflict remains."""
+    expected = {str(job_id) for job_id in job_ids if str(job_id)}
+    if not expected:
+        return
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        try:
+            from cron.scheduler import get_running_job_ids
+
+            in_process = expected.intersection(get_running_job_ids())
+        except Exception as exc:
+            raise RuntimeError(f"cannot inspect in-process cron executions: {exc}") from exc
+        durable = _active_conflicting_cron_executions(Path(home), sorted(expected))
+        active = sorted(in_process.union(durable))
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "conflicting cron executions did not quiesce before migration: "
+                + ", ".join(active)
+            )
+        time.sleep(0.05)
+
+
 def _prepare_cron(schedule: str) -> tuple[str, list[dict[str, Any]]]:
-    """Disable conflicts and prepare one exact, still-paused target."""
-    from cron.jobs import create_job, list_jobs, update_job
+    """Remove obsolete jobs and prepare one exact, still-paused target."""
+    from cron.jobs import create_job, list_jobs, remove_job, update_job
 
     jobs = list_jobs(include_disabled=True)
     target = _select_control_job(jobs)
@@ -498,10 +677,30 @@ def _prepare_cron(schedule: str) -> tuple[str, list[dict[str, Any]]]:
     target_id = str(target["id"]) if target is not None else None
     for job in jobs:
         reason = _conflict_reason(job, target_id=target_id)
-        if reason and _disable_job(job, reason):
-            actions.append(
-                {"job_id": str(job.get("id")), "name": str(job.get("name") or ""), "action": "disabled", "reason": reason}
-            )
+        if not reason:
+            continue
+        job_id = str(job.get("id") or "")
+        if job_id == target_id:
+            if _disable_job(job, reason):
+                actions.append(
+                    {
+                        "job_id": job_id,
+                        "name": str(job.get("name") or ""),
+                        "action": "disabled",
+                        "reason": reason,
+                    }
+                )
+            continue
+        if not remove_job(job_id, remove_output=False):
+            raise RuntimeError(f"failed to remove obsolete cron job: {job_id}")
+        actions.append(
+            {
+                "job_id": job_id,
+                "name": str(job.get("name") or ""),
+                "action": "removed",
+                "reason": reason,
+            }
+        )
 
     if target is None:
         created = create_job(
@@ -539,8 +738,8 @@ def _activate_cron(target_id: str, schedule: str) -> dict[str, Any]:
     ):
         raise RuntimeError("control-plane cron target is not exactly prepared")
     for job in jobs:
-        if str(job.get("id")) != target_id and _conflict_reason(job, target_id=target_id) and _job_enabled(job):
-            raise RuntimeError(f"cron conflict became enabled during migration: {job.get('id')}")
+        if str(job.get("id")) != target_id and _conflict_reason(job, target_id=target_id):
+            raise RuntimeError(f"cron conflict appeared during migration: {job.get('id')}")
     activated = update_job(
         target_id,
         {
@@ -561,27 +760,47 @@ def migrate_installation(
     schedule: str = DEFAULT_SCHEDULE,
     script_source: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Serialize migration against pulses and the native cron ticker lock."""
-    from cron.jobs import _jobs_lock
+    """Serialize migration, quiesce conflicts, then converge atomically."""
+    from cron.jobs import _jobs_lock, load_jobs, save_jobs
 
     target_home = Path(home) if home else get_hermes_home()
     operation_lock = target_home / "run" / "trading-control-plane.pulse.lock"
-    with pulse_lock(operation_lock), _jobs_lock():
-        manifest_path = migration_dir(target_home) / "manifest.json"
-        if manifest_path.exists():
-            verification = verify_installation(
-                home=target_home,
-                script_source=script_source,
-            )
-            if verification["ok"]:
-                existing = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if isinstance(existing, dict) and existing.get("migration") == MIGRATION_NAME:
-                    return existing
-        return _migrate_installation_locked(
-            home=target_home,
-            schedule=schedule,
-            script_source=script_source,
-        )
+    with pulse_lock(operation_lock), _cron_tick_lock(target_home):
+        jobs_before: list[dict[str, Any]] = []
+        try:
+            with _jobs_lock():
+                manifest_path = migration_dir(target_home) / "manifest.json"
+                if manifest_path.exists():
+                    verification = verify_installation(
+                        home=target_home,
+                        script_source=script_source,
+                    )
+                    if verification["ok"]:
+                        existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(existing, dict)
+                            and existing.get("migration") == MIGRATION_NAME
+                            and existing.get("schema_version") == MIGRATION_SCHEMA_VERSION
+                        ):
+                            return existing
+                jobs_before = load_jobs()
+                conflict_ids = _quiesce_cron_conflicts(jobs_before)
+
+            # Do not hold jobs.json's lock while waiting: a running cron's
+            # completion path needs it to persist its terminal state.
+            _wait_for_conflicting_cron_quiescence(target_home, conflict_ids)
+            with _jobs_lock():
+                return _migrate_installation_locked(
+                    home=target_home,
+                    schedule=schedule,
+                    script_source=script_source,
+                    jobs_before=jobs_before,
+                )
+        except Exception:
+            if jobs_before:
+                with _jobs_lock():
+                    save_jobs(jobs_before)
+            raise
 
 
 def _migrate_installation_locked(
@@ -589,12 +808,14 @@ def _migrate_installation_locked(
     home: Optional[Path] = None,
     schedule: str = DEFAULT_SCHEDULE,
     script_source: Optional[Path] = None,
+    jobs_before: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Install and converge v2 atomically per store, with durable rollback.
+    """Install and converge v2 atomically with a durable audit snapshot.
 
     Re-running the migration is a no-op once every invariant is satisfied.
-    If a step fails, the pre-migration snapshots are restored before the
-    exception is re-raised.
+    If this attempt fails, its immediate pre-attempt state is restored before
+    the exception is re-raised. Historical pre-v2 snapshots are never exposed
+    as an operator rollback path.
     """
     from cron.jobs import load_jobs, save_jobs
     from hermes_cli.config import get_config_path
@@ -603,7 +824,8 @@ def _migrate_installation_locked(
     source = Path(script_source) if script_source else _script_source()
     source_bytes = source.read_bytes()
     script_path = installed_script_path(target_home)
-    jobs_before = load_jobs()
+    if jobs_before is None:
+        jobs_before = load_jobs()
     config_path = get_config_path()
     _validate_pre_migration_config()
     projection_path = target_home / PROJECTION_RELATIVE
@@ -632,11 +854,10 @@ def _migrate_installation_locked(
     # script instead of materializing an empty file.
     if not existing_manifest:
         existing_manifest = {
-            "schema_version": 1,
+            "schema_version": MIGRATION_SCHEMA_VERSION,
             "migration": MIGRATION_NAME,
             "original": snapshots,
             "prepared": True,
-            "rolled_back": False,
         }
         _atomic_write_json(manifest_path, existing_manifest, sensitive=True)
 
@@ -663,9 +884,8 @@ def _migrate_installation_locked(
         if not verification["ok"]:
             raise RuntimeError("migration verification failed: " + "; ".join(verification["failures"]))
     except Exception:
-        # Roll back this attempt, not necessarily all the way to the first-ever
-        # migration.  Durable backups remain available for the explicit
-        # operator rollback command.
+        # Roll back only this failed attempt. The durable first-run snapshot is
+        # audit evidence and is deliberately not an executable rollback path.
         save_jobs(jobs_before)
         for path, (existed, contents) in immediate_files.items():
             if existed:
@@ -680,7 +900,7 @@ def _migrate_installation_locked(
         raise
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": MIGRATION_SCHEMA_VERSION,
         "migration": MIGRATION_NAME,
         "board": BOARD,
         "target_job_id": target_job_id,
@@ -695,7 +915,6 @@ def _migrate_installation_locked(
             "projection": "state.before.json" if snapshots["projection_existed"] else None,
         },
         "original": snapshots if not existing_manifest else existing_manifest.get("original", snapshots),
-        "rollback_command": f"{sys.executable} -m hermes_cli.main trading-control-plane migrate --rollback",
         "last_run": {
             "script_changed": script_changed,
             "config_changed": config_changed,
@@ -703,121 +922,9 @@ def _migrate_installation_locked(
             "state_migration": state_migration,
         },
         "verification": verification,
-        "rolled_back": False,
     }
     _atomic_write_json(manifest_path, manifest, sensitive=True)
     return manifest
-
-
-def _validated_rollback_payload(home: Path) -> dict[str, Any]:
-    """Read and validate every rollback byte/digest before live mutation."""
-    directory = migration_dir(home)
-    manifest_path = directory / "manifest.json"
-    if not manifest_path.exists():
-        raise FileNotFoundError(f"rollback manifest is missing in {directory}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("migration") != MIGRATION_NAME:
-        raise ValueError("rollback manifest is invalid")
-    original = manifest.get("original")
-    if not isinstance(original, Mapping):
-        raise ValueError("rollback manifest has no original snapshot metadata")
-
-    def read_backup(name: str, digest_key: str, *, required: bool) -> Optional[bytes]:
-        path = directory / name
-        if not required:
-            return None
-        if not path.exists():
-            raise FileNotFoundError(f"rollback backup is missing: {name}")
-        _secure_sensitive_path(path)
-        contents = path.read_bytes()
-        expected = original.get(digest_key)
-        if not isinstance(expected, str) or _sha256_bytes(contents) != expected:
-            raise ValueError(f"rollback backup digest mismatch: {name}")
-        return contents
-
-    config_bytes = read_backup("config.before.yaml", "config_sha256", required=True)
-    jobs_bytes = read_backup("cron-jobs.before.json", "jobs_sha256", required=True)
-    script_bytes = read_backup(
-        "script.before.py",
-        "script_sha256",
-        required=bool(original.get("script_existed")),
-    )
-    projection_bytes = read_backup(
-        "state.before.json",
-        "projection_sha256",
-        required=bool(original.get("projection_existed")),
-    )
-    jobs_doc = json.loads((jobs_bytes or b"").decode("utf-8"))
-    jobs = jobs_doc.get("jobs") if isinstance(jobs_doc, Mapping) else None
-    if not isinstance(jobs, list) or not all(isinstance(job, Mapping) for job in jobs):
-        raise ValueError("rollback cron snapshot is invalid")
-    return {
-        "manifest": manifest,
-        "manifest_path": manifest_path,
-        "original": original,
-        "config": config_bytes or b"",
-        "script": script_bytes,
-        "projection": projection_bytes,
-        "jobs": jobs,
-    }
-
-
-def rollback_installation(*, home: Optional[Path] = None, mark_manifest: bool = True) -> dict[str, Any]:
-    """Restore a fully prevalidated snapshot under pulse and cron locks."""
-    from cron.jobs import _jobs_lock
-
-    target_home = Path(home) if home else get_hermes_home()
-    operation_lock = target_home / "run" / "trading-control-plane.pulse.lock"
-    with pulse_lock(operation_lock), _jobs_lock():
-        return _rollback_installation_locked(
-            home=target_home, mark_manifest=mark_manifest
-        )
-
-
-def _rollback_installation_locked(*, home: Path, mark_manifest: bool) -> dict[str, Any]:
-    from cron.jobs import save_jobs
-    from hermes_cli.config import get_config_path
-
-    target_home = Path(home)
-    payload = _validated_rollback_payload(target_home)
-    original = payload["original"]
-    config_path = get_config_path()
-    if bool(original.get("config_existed", True)):
-        _atomic_write_bytes(config_path, payload["config"], sensitive=True)
-    else:
-        try:
-            config_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    script_path = installed_script_path(target_home)
-    if bool(original.get("script_existed")):
-        _atomic_write_bytes(script_path, payload["script"])
-    else:
-        try:
-            script_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    projection_path = target_home / PROJECTION_RELATIVE
-    if bool(original.get("projection_existed")):
-        _atomic_write_bytes(projection_path, payload["projection"])
-    else:
-        try:
-            projection_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    # Cron jobs are restored last while the native global lock excludes the
-    # ticker; no restored legacy job can observe partially restored files.
-    save_jobs(payload["jobs"])
-
-    manifest = payload["manifest"]
-    if mark_manifest:
-        manifest["rolled_back"] = True
-        manifest["rollback_result"] = "restored"
-        _atomic_write_json(payload["manifest_path"], manifest, sensitive=True)
-    return {"ok": True, "migration": MIGRATION_NAME, "restored": ["config", "cron_jobs", "script", "projection"]}
 
 
 def _load_effective_config() -> dict[str, Any]:
@@ -853,6 +960,9 @@ def verify_installation(
     if section.get("routing_policy") != f"kanban.routing.boards.{BOARD}":
         failures.append("routing policy is not centralized on the Kanban board policy")
     raw_config = read_raw_config()
+    raw_section = raw_config.get("trading_control_plane")
+    if isinstance(raw_section, Mapping) and "lanes" in raw_section:
+        failures.append("legacy trading_control_plane.lanes mapping remains")
     policy = load_board_policy(raw_config, BOARD)
     if not policy.chat_id:
         failures.append("central Trading board policy has no Telegram chat_id")
@@ -888,16 +998,18 @@ def verify_installation(
         projection = json.loads(projection_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         projection = {}
-    if projection.get("schema_version") != 2 or projection.get("source_of_truth") != "kanban":
-        failures.append("TradingResearchLoop v2 projection is missing or not Kanban-sourced")
-    migration = projection.get("migration")
-    if isinstance(migration, Mapping) and migration.get("operational_state_imported") is not False:
-        failures.append("legacy operational counters were imported into v2")
+    if (
+        projection.get("schema_version") != 2
+        or projection.get("projection") != "TradingControlPlane"
+        or projection.get("source_of_truth") != "kanban"
+    ):
+        failures.append("TradingControlPlane projection is missing or not Kanban-sourced")
 
     jobs = list_jobs(include_disabled=True)
     control_jobs = [job for job in jobs if _is_control_job(job)]
     enabled_control = [job for job in control_jobs if _job_enabled(job)]
     target = _select_control_job(control_jobs)
+    legacy_jobs = [job for job in jobs if _is_legacy_job(job)]
     if target is None:
         failures.append("control-plane cron target is missing")
     elif not _job_converged(target, SCRIPT_FILENAME):
@@ -911,15 +1023,15 @@ def verify_installation(
         if target is not None and job_id == str(target.get("id")):
             continue
         reason = _conflict_reason(job, target_id=str(target.get("id")) if target else None)
-        if reason and _job_enabled(job):
-            failures.append(f"cron conflict {job_id or job.get('name')} is enabled")
+        if reason:
+            failures.append(f"cron conflict {job_id or job.get('name')} remains present")
 
     return {
         "ok": not failures,
         "failures": failures,
         "enabled_control_plane_jobs": [str(job.get("id")) for job in enabled_control],
         "target_job_id": str(target.get("id")) if target else None,
-        "legacy_arbor_conflict": "NONE" if not any("legacy Arbor pulse" in item for item in failures) else "PRESENT",
+        "legacy_trading_jobs": [str(job.get("id") or job.get("name") or "") for job in legacy_jobs],
         "flags": {key: section.get(key) for key in CONTROL_FLAGS},
         "script": str(script_path),
         "source_of_truth": projection.get("source_of_truth"),
@@ -999,6 +1111,64 @@ def doctor_report(*, home: Optional[Path] = None) -> dict[str, Any]:
 
 
 @contextmanager
+def _cron_tick_lock(
+    home: Path,
+    *,
+    timeout_seconds: float = CRON_QUIESCE_TIMEOUT_SECONDS,
+) -> Iterator[None]:
+    """Acquire the native scheduler's tick lock before touching jobs.json.
+
+    The built-in scheduler holds this same byte-range/flock lock from due-list
+    capture through executor submission. Waiting for it first guarantees there
+    is no copied legacy job between ``get_due_jobs`` and the running-set guard.
+    """
+    lock_path = Path(home) / "cron" / ".tick.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    stream = lock_path.open("a+b")
+    acquired = False
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    try:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"0")
+            stream.flush()
+        while not acquired:
+            stream.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except (OSError, BlockingIOError) as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"cron scheduler did not release its tick lock: {lock_path}"
+                    ) from exc
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        stream.close()
+
+
+@contextmanager
 def pulse_lock(path: Path) -> Iterator[None]:
     """Cross-platform, non-blocking process lock for a single pulse."""
     path = Path(path)
@@ -1070,11 +1240,11 @@ def run_pulse(*, home: Optional[Path] = None, max_recovery_actions: int = 20) ->
 
 def rebuild_state() -> dict[str, Any]:
     from hermes_cli import kanban_db as kb
-    from hermes_cli.trading_control_plane import rebuild_trading_research_loop
+    from hermes_cli.trading_control_plane import rebuild_control_plane_projection
 
     conn = kb.connect(board=BOARD)
     try:
-        return rebuild_trading_research_loop(conn)
+        return rebuild_control_plane_projection(conn)
     finally:
         conn.close()
 
@@ -1168,6 +1338,10 @@ def e2e_dry_run() -> dict[str, Any]:
         try:
             inbound = {str(item["thread_id"]): item["profile"] for item in policy.inbound_routes()}
             checks["INBOUND_ROUTING"] = all(inbound.get(route.thread_id) == route.profile for route in policy.routes)
+            executive_route = next(route for route in policy.routes if route.executive)
+            non_executive_origin = next(
+                route.thread_id for route in policy.routes if not route.executive
+            )
             fake = _FakeTransport()
             outbound_ok = True
             identity_ok = True
@@ -1192,7 +1366,9 @@ def e2e_dry_run() -> dict[str, Any]:
                 run_id = int(claimed.current_run_id)
                 # Start every task outside its destination so the update path,
                 # not a pre-arranged row, proves the specialist route.
-                origin_thread = "11" if route.thread_id == "10" else "10"
+                origin_thread = (
+                    non_executive_origin if route.executive else executive_route.thread_id
+                )
                 kb.add_notify_sub(
                     conn,
                     task_id=task_id,
@@ -1309,7 +1485,6 @@ def e2e_dry_run() -> dict[str, Any]:
             # Specialist desks produce detailed fake completions.  The
             # executive route is handled separately below as a summary-only
             # delivery, while remaining one of the twelve desk tasks.
-            executive_route = next(route for route in policy.routes if route.executive)
             for route in policy.routes:
                 if route is executive_route:
                     continue
@@ -1318,7 +1493,13 @@ def e2e_dry_run() -> dict[str, Any]:
             # A non-executive orchestrator result must lose its origin-QG
             # subscription and can therefore never reach the fake transport.
             detail_id = kb.create_task(conn, title="non-executive detail", assignee="orchestrator", board=BOARD)
-            kb.add_notify_sub(conn, task_id=detail_id, platform="telegram", chat_id="fake-chat", thread_id="10")
+            kb.add_notify_sub(
+                conn,
+                task_id=detail_id,
+                platform="telegram",
+                chat_id="fake-chat",
+                thread_id=executive_route.thread_id,
+            )
             detail = sync_task_subscription(conn, {"id": detail_id, "assignee": "orchestrator"}, policy)
 
             summary_id, summary_sub = create_and_deliver(
@@ -1333,12 +1514,13 @@ def e2e_dry_run() -> dict[str, Any]:
             checks["QG_SUMMARY_ONLY"] = (
                 detail.get("action") == "executive_only_skipped"
                 and conn.execute("SELECT COUNT(*) FROM kanban_notify_subs WHERE task_id = ?", (detail_id,)).fetchone()[0] == 0
-                and str(summary_sub.get("thread_id")) == "10"
+                and str(summary_sub.get("thread_id")) == executive_route.thread_id
                 and summary_event["event"]["payload"]["summary"] == "synthetic executive summary only"
                 and sum(
                     1
                     for sent in fake.sent
-                    if str(sent["metadata"].get("destination_thread_id")) == "10"
+                    if str(sent["metadata"].get("destination_thread_id"))
+                    == executive_route.thread_id
                 ) == 1
             )
 
@@ -1431,8 +1613,7 @@ def build_parser(subparsers: Any) -> argparse.ArgumentParser:
         ("pulse", "Run one locked, bounded synchronization pulse"),
     ):
         commands.add_parser(name, help=help_text)
-    migrate = commands.add_parser("migrate", help="Install or roll back the idempotent v2 migration")
-    migrate.add_argument("--rollback", action="store_true", help="Restore the pre-migration snapshots")
+    migrate = commands.add_parser("migrate", help="Install or converge the idempotent v2 migration")
     migrate.add_argument("--schedule", default=DEFAULT_SCHEDULE, help=f"Pulse schedule (default: {DEFAULT_SCHEDULE})")
     parser.set_defaults(func=trading_control_plane_command)
     return parser
@@ -1462,7 +1643,7 @@ def trading_control_plane_command(args: argparse.Namespace) -> int:
             projection = rebuild_state()
             result = {"ok": True, "revision": projection.get("revision"), "tasks": len(projection.get("tasks", {}))}
         elif command == "migrate":
-            result = rollback_installation() if getattr(args, "rollback", False) else migrate_installation(schedule=args.schedule)
+            result = migrate_installation(schedule=args.schedule)
         elif command == "migration-verify":
             result = verify_installation()
         elif command == "e2e-dry-run":
@@ -1489,16 +1670,18 @@ def trading_control_plane_command(args: argparse.Namespace) -> int:
 __all__ = [
     "CONTROL_FLAGS",
     "CONTROL_JOB_NAME",
+    "CANONICAL_JOB_ID",
+    "LEGACY_HEALTH_WATCHDOG_JOB_ID",
+    "LEGACY_ORDERBOOK_MONITOR_JOB_ID",
     "LEGACY_PULSE_JOB_ID",
+    "LEGACY_SKILL_SYNC_JOB_ID",
     "LEGACY_WATCHDOG_JOB_ID",
-    "REPLACED_JOB_ID",
     "PulseAlreadyRunning",
     "build_parser",
     "doctor_report",
     "e2e_dry_run",
     "migrate_installation",
     "pulse_lock",
-    "rollback_installation",
     "routing_test_report",
     "run_pulse",
     "start_control_plane",

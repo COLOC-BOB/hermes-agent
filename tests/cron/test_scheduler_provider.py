@@ -359,16 +359,66 @@ def test_fire_due_default_claims_then_runs(monkeypatch):
     """The default fire_due claims via the store CAS, fetches the job, and runs
     it through the shared run_one_job body."""
     import cron.jobs as jobs
+    import cron.executions as executions
     import cron.scheduler as sched
     from cron.scheduler_provider import InProcessCronScheduler
 
     ran = []
     monkeypatch.setattr(jobs, "claim_job_for_fire", lambda jid: True, raising=False)
     monkeypatch.setattr(jobs, "get_job", lambda jid: {"id": jid, "name": "t"})
+    monkeypatch.setattr(
+        executions,
+        "create_execution",
+        lambda jid, *, source: {"id": f"exec-{source}-{jid}"},
+    )
     monkeypatch.setattr(sched, "run_one_job", lambda job, **kw: ran.append(job["id"]) or True)
 
     assert InProcessCronScheduler().fire_due("j1") is True
     assert ran == ["j1"]
+
+
+def test_fire_due_holds_store_lock_until_execution_is_durable(monkeypatch):
+    """Migration cannot interpose after claim but before execution evidence."""
+    import cron.jobs as jobs
+    import cron.executions as executions
+    import cron.scheduler as sched
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    state = {"locked": False}
+
+    class ObservedLock:
+        def __enter__(self):
+            assert state["locked"] is False
+            state["locked"] = True
+
+        def __exit__(self, *_exc):
+            state["locked"] = False
+
+    monkeypatch.setattr(jobs, "_jobs_lock", lambda: ObservedLock())
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda _jid: state["locked"],
+    )
+    monkeypatch.setattr(
+        jobs,
+        "get_job",
+        lambda jid: {"id": jid, "name": "legacy"} if state["locked"] else None,
+    )
+
+    def create_execution(_jid, *, source):
+        assert state["locked"] is True
+        return {"id": f"durable-{source}"}
+
+    def run_one_job(job, **_kwargs):
+        assert state["locked"] is False
+        assert job["execution_id"] == "durable-builtin"
+        return True
+
+    monkeypatch.setattr(executions, "create_execution", create_execution)
+    monkeypatch.setattr(sched, "run_one_job", run_one_job)
+
+    assert InProcessCronScheduler().fire_due("legacy-job") is True
 
 
 def test_fire_due_lost_claim_does_not_run(monkeypatch):
